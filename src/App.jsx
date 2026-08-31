@@ -6,6 +6,7 @@ import { getPageTitle } from './seo'
 
 const HomePage = lazy(() => import('./pages/Home'))
 const ShopPage = lazy(() => import('./pages/Shop'))
+const ProductDetailPage = lazy(() => import('./pages/ProductDetail'))
 const DropsPage = lazy(() => import('./pages/Drops'))
 const AboutPage = lazy(() => import('./pages/About'))
 const CollectionsPage = lazy(() => import('./pages/Collections'))
@@ -142,6 +143,7 @@ function App() {
         <Routes>
         <Route path="/" element={<HomePage />} />
         <Route path="/shop" element={<ShopPage />} />
+        <Route path="/products/:slug" element={<ProductDetailPage />} />
         <Route path="/drops" element={<DropsPage />} />
         <Route path="/about" element={<AboutPage />} />
         <Route path="/collections" element={<CollectionsPage />} />

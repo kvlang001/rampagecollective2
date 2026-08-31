@@ -1,15 +1,14 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 
 function CookieConsent() {
-  const [isVisible, setIsVisible] = useState(false)
-  const [showDetails, setShowDetails] = useState(false)
-
-  useEffect(() => {
-    const cookieConsent = localStorage.getItem('rampage-cookie-consent')
-    if (!cookieConsent) {
-      setIsVisible(true)
+  const [isVisible, setIsVisible] = useState(() => {
+    if (typeof window === 'undefined') {
+      return false
     }
-  }, [])
+
+    return !localStorage.getItem('rampage-cookie-consent')
+  })
+  const [showDetails, setShowDetails] = useState(false)
 
   const handleAcceptAll = () => {
     localStorage.setItem('rampage-cookie-consent', JSON.stringify({
