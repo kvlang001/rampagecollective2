@@ -1,44 +1,55 @@
 import { supabase } from './supabase'
 
-export const formatPrice = (value) => {
-  const amount = Number(value ?? 0)
+const CURRENCY_CODE = 'USD'
+const PRODUCT_SELECT = 'id, category_id, name, slug, short_description, description, details, tags, images, base_price_cents, compare_at_price_cents, is_active, is_featured, featured_order, created_at, updated_at, categories(name, slug), product_variants(*)'
+
+export const SUPABASE_NOT_CONFIGURED_MESSAGE =
+  "The store isn't connected to its database yet. Check the Supabase environment variables."
+
+export const isSupabaseConfigured = () =>
+  Boolean(import.meta.env.VITE_SUPABASE_URL?.trim() && import.meta.env.VITE_SUPABASE_ANON_KEY?.trim())
+
+export const formatPrice = (cents) => {
+  const amount = Number(cents ?? 0) / 100
 
   if (Number.isNaN(amount)) {
-    return '$0.00'
+    return new Intl.NumberFormat('en-US', {
+      style: 'currency',
+      currency: CURRENCY_CODE,
+    }).format(0)
   }
 
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: 'USD',
+    currency: CURRENCY_CODE,
   }).format(amount)
 }
 
-export const normalizeProductRecord = (product = {}) => {
-  const images = Array.isArray(product.images) ? product.images.filter(Boolean) : []
-  const basePrice = Number(product.base_price ?? product.basePrice ?? 0)
+export const getEffectivePriceCents = (product, variant) =>
+  Number(variant?.price_override_cents ?? product.base_price_cents ?? 0)
 
-  return {
-    id: product.id ?? null,
-    name: product.name ?? '',
-    slug: product.slug ?? '',
-    description: product.description ?? '',
-    category: product.category ?? 'Uncategorized',
-    basePrice,
-    imageCount: images.length,
-    images,
-    isActive: Boolean(product.is_active ?? product.isActive ?? true),
-    priceLabel: formatPrice(basePrice),
+export const getLowestEffectivePriceCents = (product) => {
+  const variants = product.product_variants ?? []
+  if (variants.length === 0) {
+    return Number(product.base_price_cents ?? 0)
   }
+
+  return Math.min(...variants.map((variant) => getEffectivePriceCents(product, variant)))
 }
 
-export const normalizeVariantGroups = (variants = []) => {
-  const uniqueValues = (key) => {
-    const values = variants
-      .map((variant) => variant?.attributes?.[key])
-      .filter((value) => typeof value !== 'undefined' && value !== null && value !== '')
+export const normalizeProductRecord = (product = {}) => ({
+  ...product,
+  images: Array.isArray(product.images) ? product.images.filter(Boolean) : [],
+  categories: product.categories ?? null,
+  product_variants: Array.isArray(product.product_variants) ? product.product_variants : [],
+})
 
-    return [...new Set(values)]
-  }
+export const normalizeVariantGroups = (variants = []) => {
+  const uniqueValues = (key) => [...new Set(
+    variants
+      .map((variant) => variant?.[key])
+      .filter((value) => typeof value === 'string' && value.trim() !== ''),
+  )]
 
   return {
     size: uniqueValues('size'),
@@ -46,78 +57,47 @@ export const normalizeVariantGroups = (variants = []) => {
   }
 }
 
-export const fetchActiveProducts = async () => {
+const requireSupabaseClient = () => {
   if (!supabase) {
-    return []
+    throw new Error(SUPABASE_NOT_CONFIGURED_MESSAGE)
   }
 
-  const { data, error } = await supabase
+  return supabase
+}
+
+export const fetchActiveProducts = async () => {
+  const client = requireSupabaseClient()
+  const { data, error } = await client
     .from('products')
-    .select('id, name, slug, description, category, base_price, images')
+    .select(PRODUCT_SELECT)
     .eq('is_active', true)
     .order('created_at', { ascending: false })
 
   if (error) {
-    console.error('Error fetching products:', error)
-    return []
+    throw error
   }
 
   return (data ?? []).map(normalizeProductRecord)
 }
 
 export const fetchProductBySlug = async (slug) => {
-  if (!supabase || !slug) {
+  if (!slug) {
     return null
   }
 
-  const { data, error } = await supabase
+  const client = requireSupabaseClient()
+  const { data, error } = await client
     .from('products')
-    .select('id, name, slug, description, category, base_price, images')
+    .select(PRODUCT_SELECT)
     .eq('is_active', true)
     .eq('slug', slug)
     .maybeSingle()
 
   if (error) {
-    console.error('Error fetching product by slug:', error)
-    return null
+    throw error
   }
 
   return data ? normalizeProductRecord(data) : null
 }
 
-export const fetchProductVariants = async (productId) => {
-  if (!supabase || !productId) {
-    return []
-  }
-
-  const { data, error } = await supabase
-    .from('product_variants')
-    .select('attributes, sku, stock, price_override')
-    .eq('product_id', productId)
-
-  if (error) {
-    console.error('Error fetching product variants:', error)
-    return []
-  }
-
-  return (data ?? []).map((variant) => ({
-    ...variant,
-    attributes: variant.attributes ?? {},
-  }))
-}
-
-export const fetchProductWithVariantsBySlug = async (slug) => {
-  const product = await fetchProductBySlug(slug)
-
-  if (!product) {
-    return null
-  }
-
-  const variants = await fetchProductVariants(product.id)
-
-  return {
-    ...product,
-    variants,
-    variantGroups: normalizeVariantGroups(variants),
-  }
-}
+export const fetchProductWithVariantsBySlug = fetchProductBySlug

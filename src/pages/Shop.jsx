@@ -1,21 +1,47 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { fetchActiveProducts, formatPrice } from '../lib/products'
+import {
+  fetchActiveProducts,
+  formatPrice,
+  getLowestEffectivePriceCents,
+  isSupabaseConfigured,
+  SUPABASE_NOT_CONFIGURED_MESSAGE,
+} from '../lib/products'
+import { getErrorMessage } from '../lib/getErrorMessage'
 
 function ShopPage() {
   const [products, setProducts] = useState([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let isMounted = true
 
     const loadProducts = async () => {
       setLoading(true)
-      const activeProducts = await fetchActiveProducts()
+      setError('')
 
-      if (isMounted) {
-        setProducts(activeProducts)
+      if (!isSupabaseConfigured()) {
+        setError(SUPABASE_NOT_CONFIGURED_MESSAGE)
         setLoading(false)
+        return
+      }
+
+      try {
+        const activeProducts = await fetchActiveProducts()
+
+        if (isMounted) {
+          setProducts(activeProducts)
+        }
+      } catch (err) {
+        if (isMounted) {
+          setError(getErrorMessage(err))
+        }
+      } finally {
+        if (isMounted) {
+          setLoading(false)
+        }
       }
     }
 
@@ -24,7 +50,7 @@ function ShopPage() {
     return () => {
       isMounted = false
     }
-  }, [])
+  }, [reloadKey])
 
   return (
     <main className="mx-auto max-w-7xl px-6 py-16 md:px-10 md:py-24">
@@ -53,18 +79,29 @@ function ShopPage() {
         <div className="rounded-2xl border border-charcoal/15 bg-white p-8 text-center text-sm uppercase tracking-[0.28em] text-muted">
           Loading products…
         </div>
+      ) : error ? (
+        <div className="rounded-2xl border border-dashed border-charcoal/25 bg-white p-12 text-center">
+          <p className="text-muted">{error}</p>
+          <button
+            type="button"
+            onClick={() => setReloadKey((key) => key + 1)}
+            className="mt-6 inline-flex items-center justify-center border border-charcoal/20 px-6 py-3 text-[10px] font-medium uppercase tracking-[0.28em] text-charcoal transition-colors hover:bg-charcoal hover:text-bone"
+          >
+            Try again
+          </button>
+        </div>
       ) : products.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-charcoal/25 bg-white p-12 text-center">
-          <p className="mb-3 text-[10px] font-medium uppercase tracking-[0.32em] text-muted">
-            Catalog update
-          </p>
-          <h2 className="font-sans text-2xl font-semibold text-charcoal">No active products are available yet.</h2>
-          <p className="mt-3 text-muted">New drops will appear here once they are published in Supabase.</p>
+          <h2 className="font-sans text-2xl font-semibold text-charcoal">No products yet</h2>
         </div>
       ) : (
         <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-3">
           {products.map((product) => {
             const primaryImage = product.images?.[0] ?? ''
+            const variants = product.product_variants ?? []
+            const soldOut = variants.length > 0 && variants.every(
+              (variant) => Number(variant.stock_quantity ?? 0) <= 0,
+            )
 
             return (
               <Link
@@ -73,6 +110,11 @@ function ShopPage() {
                 className="group block overflow-hidden border border-charcoal/20 bg-white transition-transform duration-200 hover:-translate-y-1"
               >
                 <div className="relative h-72 overflow-hidden bg-[#e8e4df]">
+                  {soldOut && (
+                    <span className="absolute right-4 top-4 z-10 border border-charcoal/15 bg-white px-3 py-2 text-[10px] font-medium uppercase tracking-[0.2em] text-charcoal">
+                      Sold out
+                    </span>
+                  )}
                   {primaryImage ? (
                     <img
                       src={primaryImage}
@@ -93,10 +135,10 @@ function ShopPage() {
                 <div className="space-y-4 p-5">
                   <div className="flex items-center justify-between gap-3">
                     <p className="text-[10px] font-medium uppercase tracking-[0.28em] text-muted">
-                      {product.category}
+                      {product.categories?.name ?? ''}
                     </p>
                     <span className="font-sans text-lg font-semibold text-charcoal">
-                      {formatPrice(product.basePrice)}
+                      From {formatPrice(getLowestEffectivePriceCents(product))}
                     </span>
                   </div>
                   <h2 className="font-sans text-xl font-semibold text-charcoal">{product.name}</h2>
