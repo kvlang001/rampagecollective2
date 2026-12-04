@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../auth/AuthContext'
 import {
   fetchAdminProducts,
@@ -251,6 +251,7 @@ function DesktopVariantTable({ product, onSaveStock }) {
 
 function AdminDashboardPage() {
   const { user, signOut } = useAuth()
+  const location = useLocation()
   const navigate = useNavigate()
   const [products, setProducts] = useState([])
   const [loading, setLoading] = useState(true)
@@ -374,6 +375,12 @@ function AdminDashboardPage() {
             Sign out
           </button>
         </header>
+
+        {location.state?.message && (
+          <p role="status" className="mb-6 border border-charcoal/15 bg-white p-4 text-sm">
+            {location.state.message}
+          </p>
+        )}
 
         <section aria-label="Inventory summary" className="mb-8 grid grid-cols-2 gap-3 lg:grid-cols-4">
           {[

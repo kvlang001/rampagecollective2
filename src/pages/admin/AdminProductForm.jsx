@@ -1,0 +1,1020 @@
+import { useEffect, useState } from 'react'
+import { Link, useBlocker, useNavigate } from 'react-router-dom'
+import {
+  deleteProduct,
+  fetchProductEditorCategories,
+  fetchProductForEditing,
+  insertProduct,
+  insertProductCategory,
+  insertProductVariants,
+  syncProductVariants,
+  updateProduct,
+} from '../../lib/adminProductEditor'
+import { formatPrice } from '../../lib/products'
+import { getErrorMessage } from '../../lib/getErrorMessage'
+import {
+  createSkuSuggestion,
+  formatCentsForInput,
+  generateSlug,
+  getUniqueErrorMessage,
+  parseDollarsToCents,
+  parseTags,
+} from '../../lib/adminProductFormUtils'
+
+const makeRowKey = () =>
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+const createEmptyVariant = () => ({
+  key: makeRowKey(),
+  id: null,
+  size: '',
+  color: '',
+  sku: '',
+  stock_quantity: '0',
+  low_stock_threshold: '5',
+  price_override: '',
+})
+
+const createEmptyForm = () => ({
+  name: '',
+  slug: '',
+  category_id: '',
+  short_description: '',
+  description: '',
+  details: '',
+  tags: '',
+  base_price: '0.00',
+  compare_at_price: '',
+  is_active: false,
+  variants: [createEmptyVariant()],
+})
+
+const serializeForm = (form) => JSON.stringify(form)
+
+const detailsToText = (details) => {
+  if (typeof details === 'string') return details
+  if (details == null) return ''
+  return JSON.stringify(details, null, 2)
+}
+
+const variantFromDatabase = (variant) => ({
+  key: variant.id,
+  id: variant.id,
+  size: variant.size ?? '',
+  color: variant.color ?? '',
+  sku: variant.sku ?? '',
+  stock_quantity: String(variant.stock_quantity ?? 0),
+  low_stock_threshold: String(variant.low_stock_threshold ?? 5),
+  price_override: formatCentsForInput(variant.price_override_cents),
+})
+
+const createSavePayload = (form, includeImages) => {
+  const product = {
+    category_id: form.category_id || null,
+    name: form.name.trim(),
+    slug: form.slug,
+    short_description: form.short_description.trim(),
+    description: form.description,
+    details: form.details,
+    tags: parseTags(form.tags),
+    base_price_cents: parseDollarsToCents(form.base_price),
+    compare_at_price_cents: form.compare_at_price.trim()
+      ? parseDollarsToCents(form.compare_at_price)
+      : null,
+    is_active: form.is_active,
+  }
+
+  if (includeImages) {
+    product.images = []
+    product.is_featured = false
+    product.featured_order = null
+  }
+
+  return product
+}
+
+const createVariantPayload = (variant) => ({
+  id: variant.id,
+  size: variant.size.trim() || null,
+  color: variant.color.trim() || null,
+  sku: variant.sku.trim(),
+  stock_quantity: Number(variant.stock_quantity),
+  low_stock_threshold: Number(variant.low_stock_threshold),
+  price_override_cents: variant.price_override.trim()
+    ? parseDollarsToCents(variant.price_override)
+    : null,
+})
+
+const normalizeForComparison = (value) => String(value ?? '').trim().toLowerCase()
+
+const getDatabaseErrorMessage = (error, context) =>
+  getUniqueErrorMessage(error, context) ?? getErrorMessage(error)
+
+const logDatabaseError = (error) => {
+  console.error(error?.message ?? String(error), error?.code)
+}
+
+class SaveStepError extends Error {
+  constructor(step, originalError, rollbackError = null, context = '') {
+    super(originalError?.message ?? 'The request failed.')
+    this.step = step
+    this.originalError = originalError
+    this.rollbackError = rollbackError
+    this.context = context
+  }
+}
+
+function AdminProductForm({ mode, productId }) {
+  const isEdit = mode === 'edit'
+  const navigate = useNavigate()
+  const [form, setForm] = useState(createEmptyForm)
+  const [categories, setCategories] = useState([])
+  const [originalVariants, setOriginalVariants] = useState([])
+  const [baseline, setBaseline] = useState(() => serializeForm(form))
+  const [slugEdited, setSlugEdited] = useState(isEdit)
+  const [loading, setLoading] = useState(true)
+  const [notFound, setNotFound] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [savedProductName, setSavedProductName] = useState('')
+  const [fieldErrors, setFieldErrors] = useState({})
+  const [formError, setFormError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [categoryName, setCategoryName] = useState('')
+  const [categoryError, setCategoryError] = useState('')
+  const [addingCategory, setAddingCategory] = useState(false)
+  const [sizesInput, setSizesInput] = useState('')
+  const [colorsInput, setColorsInput] = useState('')
+  const [variantHelperMessage, setVariantHelperMessage] = useState('')
+  const [deleteOpen, setDeleteOpen] = useState(false)
+  const [deleteConfirmation, setDeleteConfirmation] = useState('')
+  const [deleteError, setDeleteError] = useState('')
+
+  useEffect(() => {
+    let active = true
+
+    const loadFormData = async () => {
+      setLoading(true)
+      setLoadError('')
+      setNotFound(false)
+
+      try {
+        const categoryRequest = fetchProductEditorCategories()
+        const productRequest = isEdit ? fetchProductForEditing(productId) : Promise.resolve(null)
+        const [loadedCategories, product] = await Promise.all([categoryRequest, productRequest])
+
+        if (!active) return
+        setCategories(loadedCategories)
+
+        if (isEdit && !product) {
+          setNotFound(true)
+          return
+        }
+
+        if (product) {
+          const variants = (product.product_variants ?? []).map(variantFromDatabase)
+          const nextForm = {
+            name: product.name ?? '',
+            slug: product.slug ?? '',
+            category_id: product.category_id ?? '',
+            short_description: product.short_description ?? '',
+            description: product.description ?? '',
+            details: detailsToText(product.details),
+            tags: Array.isArray(product.tags) ? product.tags.join(', ') : '',
+            base_price: formatCentsForInput(product.base_price_cents),
+            compare_at_price: formatCentsForInput(product.compare_at_price_cents),
+            is_active: Boolean(product.is_active),
+            variants: variants.length ? variants : [createEmptyVariant()],
+          }
+          const original = (product.product_variants ?? []).map((variant) => ({
+            ...variant,
+            size: variant.size ?? null,
+            color: variant.color ?? null,
+            price_override_cents: variant.price_override_cents ?? null,
+          }))
+
+          setForm(nextForm)
+          setOriginalVariants(original)
+          setBaseline(serializeForm(nextForm))
+          setSavedProductName(product.name ?? '')
+          setSlugEdited(true)
+        } else {
+          const nextForm = createEmptyForm()
+          setForm(nextForm)
+          setOriginalVariants([])
+          setBaseline(serializeForm(nextForm))
+          setSavedProductName('')
+        }
+      } catch (error) {
+        if (active) setLoadError(getErrorMessage(error))
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+
+    loadFormData()
+    return () => {
+      active = false
+    }
+  }, [isEdit, productId, loadAttempt])
+
+  const isDirty = !loading && !loadError && !saving && !notFound && serializeForm(form) !== baseline
+  const blocker = useBlocker(isDirty)
+  const basePriceCents = parseDollarsToCents(form.base_price)
+
+  useEffect(() => {
+    if (!isDirty) return undefined
+
+    const warnBeforeUnload = (event) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+
+    window.addEventListener('beforeunload', warnBeforeUnload)
+    return () => window.removeEventListener('beforeunload', warnBeforeUnload)
+  }, [isDirty])
+
+  const focusField = (fieldName) => {
+    const field = document.querySelector(`[data-field-key="${fieldName}"]`)
+      ?? (fieldName === 'variants'
+        ? document.querySelector('[data-field-key^="variant."][data-variant-first="true"]')
+        : null)
+    field?.focus()
+  }
+
+  const updateField = (fieldName, value) => {
+    setFieldErrors({})
+    setForm((current) => {
+      const next = { ...current, [fieldName]: value }
+      if (fieldName === 'name' && !slugEdited && !isEdit) {
+        next.slug = generateSlug(value)
+      }
+      return next
+    })
+  }
+
+  const updateVariant = (key, fieldName, value) => {
+    setFieldErrors({})
+    setForm((current) => ({
+      ...current,
+      variants: current.variants.map((variant) =>
+        variant.key === key ? { ...variant, [fieldName]: value } : variant,
+      ),
+    }))
+  }
+
+  const addCategory = async () => {
+    const name = categoryName.trim()
+    if (!name) {
+      setCategoryError('Enter a category name.')
+      focusField('categoryName')
+      return
+    }
+
+    const slug = generateSlug(name)
+    if (!slug) {
+      setCategoryError('Enter a category name that can be used to create a slug.')
+      focusField('categoryName')
+      return
+    }
+
+    setAddingCategory(true)
+    setCategoryError('')
+
+    try {
+      const category = await insertProductCategory(name, slug)
+      setCategories((current) => [...current, category].sort((a, b) => a.name.localeCompare(b.name)))
+      updateField('category_id', category.id)
+      setCategoryName('')
+    } catch (error) {
+      logDatabaseError(error)
+      setCategoryError(getDatabaseErrorMessage(error, 'category slug'))
+    } finally {
+      setAddingCategory(false)
+    }
+  }
+
+  const addVariant = () => {
+    setForm((current) => ({ ...current, variants: [...current.variants, createEmptyVariant()] }))
+    setVariantHelperMessage('')
+  }
+
+  const removeVariant = (key) => {
+    setForm((current) => ({
+      ...current,
+      variants: current.variants.length > 1
+        ? current.variants.filter((variant) => variant.key !== key)
+        : current.variants,
+    }))
+    setFieldErrors({})
+  }
+
+  const generateVariants = () => {
+    const sizes = [...new Set(sizesInput.split(',').map((value) => value.trim()).filter(Boolean))]
+    const colors = [...new Set(colorsInput.split(',').map((value) => value.trim()).filter(Boolean))]
+    if (sizes.length === 0 && colors.length === 0) {
+      setVariantHelperMessage('Enter at least one size or color.')
+      focusField('sizesInput')
+      return
+    }
+
+    const sizeOptions = sizes.length ? sizes : ['']
+    const colorOptions = colors.length ? colors : ['']
+    const existingCombinations = new Set(form.variants.map((variant) =>
+      `${normalizeForComparison(variant.size)}\u0000${normalizeForComparison(variant.color)}`,
+    ))
+    const existingSkus = new Set(form.variants.map((variant) => normalizeForComparison(variant.sku)))
+    const additions = []
+
+    for (const size of sizeOptions) {
+      for (const color of colorOptions) {
+        const combination = `${normalizeForComparison(size)}\u0000${normalizeForComparison(color)}`
+        if (existingCombinations.has(combination)) continue
+        existingCombinations.add(combination)
+
+        let sku = createSkuSuggestion(form.slug || 'PRODUCT', size, color)
+        let suffix = 2
+        while (existingSkus.has(normalizeForComparison(sku))) {
+          sku = `${createSkuSuggestion(form.slug || 'PRODUCT', size, color)}-${suffix}`
+          suffix += 1
+        }
+        existingSkus.add(normalizeForComparison(sku))
+
+        additions.push({
+          ...createEmptyVariant(),
+          size,
+          color,
+          sku,
+          stock_quantity: '0',
+        })
+      }
+    }
+
+    if (additions.length === 0) {
+      setVariantHelperMessage('All of those size and color combinations already exist.')
+      return
+    }
+
+    const isUntouchedStandardRow = form.variants.length === 1
+      && !form.variants[0].id
+      && !form.variants[0].size.trim()
+      && !form.variants[0].color.trim()
+      && !form.variants[0].sku.trim()
+      && form.variants[0].stock_quantity === '0'
+      && form.variants[0].low_stock_threshold === '5'
+      && !form.variants[0].price_override.trim()
+    const existingRows = isUntouchedStandardRow ? [] : form.variants
+    setForm((current) => ({ ...current, variants: [...existingRows, ...additions] }))
+    setVariantHelperMessage(`${additions.length} variant${additions.length === 1 ? '' : 's'} added.`)
+    setFieldErrors({})
+  }
+
+  const validate = () => {
+    const errors = {}
+    const addError = (key, message) => {
+      if (!errors[key]) errors[key] = message
+    }
+
+    if (!form.name.trim()) addError('name', 'Product name is required.')
+    if (form.name.trim().length > 120) addError('name', 'Product name must be 120 characters or fewer.')
+    if (!form.slug) addError('slug', 'Slug is required.')
+    else if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(form.slug)) {
+      addError('slug', 'Use lowercase letters, numbers, and single hyphens only.')
+    }
+    if (form.short_description.length > 160) {
+      addError('short_description', 'Short description must be 160 characters or fewer.')
+    }
+
+    const baseCents = parseDollarsToCents(form.base_price)
+    if (baseCents == null) {
+      addError('base_price', 'Enter a price from $0 to $100,000 with up to two decimals.')
+    }
+
+    let compareCents = null
+    if (form.compare_at_price.trim()) {
+      compareCents = parseDollarsToCents(form.compare_at_price)
+      if (compareCents == null) {
+        addError('compare_at_price', 'Enter a price from $0 to $100,000 with up to two decimals.')
+      } else if (baseCents != null && compareCents <= baseCents) {
+        addError('compare_at_price', 'Compare-at price must be greater than the base price.')
+      }
+    }
+
+    if (form.variants.length === 0) addError('variants', 'Add at least one variant.')
+    if (form.variants.length > 1 && form.variants.some((variant) =>
+      !variant.size.trim() && !variant.color.trim(),
+    )) {
+      addError('variants', 'A standard variant cannot be combined with other variants.')
+    }
+
+    const combinations = new Map()
+    const skus = new Map()
+    form.variants.forEach((variant) => {
+      const rowPrefix = `variant.${variant.key}.`
+      if (!variant.sku.trim()) addError(`${rowPrefix}sku`, 'SKU is required.')
+
+      const stock = variant.stock_quantity.trim()
+      if (!/^\d+$/.test(stock) || Number(stock) > 100000) {
+        addError(`${rowPrefix}stock_quantity`, 'Enter a whole number from 0 to 100,000.')
+      }
+
+      const threshold = variant.low_stock_threshold.trim()
+      if (!/^\d+$/.test(threshold) || Number(threshold) > 100000) {
+        addError(`${rowPrefix}low_stock_threshold`, 'Enter a whole number from 0 to 100,000.')
+      }
+
+      if (variant.price_override.trim() && parseDollarsToCents(variant.price_override) == null) {
+        addError(`${rowPrefix}price_override`, 'Enter a price from $0 to $100,000 with up to two decimals.')
+      }
+
+      const combination = `${normalizeForComparison(variant.size)}\u0000${normalizeForComparison(variant.color)}`
+      if (combinations.has(combination)) {
+        addError(`${rowPrefix}size`, 'This size and color combination is duplicated.')
+        addError(`${rowPrefix}color`, 'This size and color combination is duplicated.')
+      } else {
+        combinations.set(combination, variant.key)
+      }
+
+      const skuKey = normalizeForComparison(variant.sku)
+      if (skuKey && skus.has(skuKey)) {
+        addError(`${rowPrefix}sku`, 'This SKU is duplicated.')
+        addError(`variant.${skus.get(skuKey)}.sku`, 'This SKU is duplicated.')
+      } else if (skuKey) {
+        skus.set(skuKey, variant.key)
+      }
+    })
+
+    setFieldErrors(errors)
+    if (Object.keys(errors).length > 0) {
+      const firstInvalid = Object.keys(errors)[0]
+      window.setTimeout(() => focusField(firstInvalid), 0)
+      return null
+    }
+
+    return {
+      product: createSavePayload(form, !isEdit),
+      variants: form.variants.map(createVariantPayload),
+      baseCents,
+      compareCents,
+    }
+  }
+
+  const saveWithStep = async (step, operation, context) => {
+    try {
+      await operation()
+    } catch (error) {
+      logDatabaseError(error)
+      throw new SaveStepError(step, error, null, context)
+    }
+  }
+
+  const handleSave = async (event) => {
+    event.preventDefault()
+    setFormError('')
+    const validated = validate()
+    if (!validated) return
+
+    setSaving(true)
+    try {
+      if (!isEdit) {
+        if (!globalThis.crypto?.randomUUID) {
+          throw new SaveStepError('product', new Error('A secure browser context is required to create products.'))
+        }
+
+        const newProductId = globalThis.crypto.randomUUID()
+        await saveWithStep('product', () => insertProduct({
+          id: newProductId,
+          ...validated.product,
+        }), 'slug')
+
+        try {
+          await insertProductVariants(newProductId, validated.variants)
+        } catch (error) {
+          logDatabaseError(error)
+          let rollbackError = null
+          try {
+            await deleteProduct(newProductId)
+          } catch (cleanupError) {
+            logDatabaseError(cleanupError)
+            rollbackError = cleanupError
+          }
+          throw new SaveStepError('variants', error, rollbackError, 'variant')
+        }
+      } else {
+        await saveWithStep('product', () => updateProduct(productId, validated.product), 'slug')
+        await saveWithStep(
+          'variants',
+          () => syncProductVariants(productId, validated.variants, originalVariants),
+          'variant',
+        )
+      }
+
+      setBaseline(serializeForm(form))
+      navigate('/admin', { replace: true, state: { message: 'Product saved.' } })
+    } catch (error) {
+      if (error instanceof SaveStepError) {
+        let message = getDatabaseErrorMessage(error.originalError, error.context)
+        if (error.rollbackError) {
+          message += ` Product rollback failed: ${getErrorMessage(error.rollbackError)}`
+        }
+        setFormError(`Saving ${error.step} failed: ${message}`)
+      } else {
+        logDatabaseError(error)
+        setFormError(`Saving product failed: ${getErrorMessage(error)}`)
+      }
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const addFieldError = (name, message) => fieldErrors[name] && (
+    <p id={`${name}-error`} role="alert" className="mt-1 text-sm text-charcoal">
+      {message}
+    </p>
+  )
+
+  const handleDelete = async () => {
+    setDeleteError('')
+    setSaving(true)
+    try {
+      await deleteProduct(productId)
+      navigate('/admin', { replace: true, state: { message: 'Product deleted.' } })
+    } catch (error) {
+      logDatabaseError(error)
+      setDeleteError(`Deleting product failed: ${getErrorMessage(error)}`)
+      setSaving(false)
+    }
+  }
+
+  const blockerActive = blocker.state === 'blocked'
+  const submitLabel = saving ? 'Saving…' : isEdit ? 'Save changes' : 'Create product'
+  const pageTitle = isEdit ? 'Edit product' : 'Add product'
+  const comparePriceCents = form.compare_at_price.trim()
+    ? parseDollarsToCents(form.compare_at_price)
+    : null
+
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-bone px-4 text-charcoal">
+        {isEdit ? 'Loading product…' : 'Loading categories…'}
+      </main>
+    )
+  }
+
+  if (loadError || notFound) {
+    return (
+      <main className="min-h-screen bg-bone px-4 py-8 text-charcoal sm:px-8">
+        <section className="mx-auto max-w-3xl border border-charcoal/15 bg-white p-6 sm:p-10">
+          <Link to="/admin" className="inline-flex min-h-11 items-center text-sm text-muted underline">
+            Back to products
+          </Link>
+          {notFound ? (
+            <h1 className="mt-6 text-2xl font-bold">Product not found</h1>
+          ) : (
+            <>
+              <p role="alert" className="mt-6 text-sm">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+                className="mt-5 min-h-11 border border-charcoal/20 px-5 text-sm font-medium"
+              >
+                Try again
+              </button>
+            </>
+          )}
+        </section>
+      </main>
+    )
+  }
+
+  return (
+    <main className="min-h-screen bg-bone px-4 py-8 text-charcoal sm:px-8 sm:py-10">
+      <div className="mx-auto w-full max-w-5xl">
+        <Link to="/admin" className="inline-flex min-h-11 items-center text-sm text-muted underline underline-offset-4">
+          Back to products
+        </Link>
+        <div className="mb-7 mt-4 flex flex-col gap-3 border-b border-charcoal/15 pb-6 sm:flex-row sm:items-end sm:justify-between">
+          <div>
+            <p className="text-xs uppercase tracking-[0.2em] text-muted">Admin inventory</p>
+            <h1 className="mt-2 text-3xl font-bold">{pageTitle}</h1>
+          </div>
+          {isEdit && (
+            <button
+              type="button"
+              onClick={() => {
+                setDeleteOpen(true)
+                setDeleteConfirmation('')
+                setDeleteError('')
+              }}
+              disabled={saving}
+              className="min-h-11 w-full border border-charcoal/30 px-5 text-sm font-medium text-charcoal sm:w-auto"
+            >
+              Delete product
+            </button>
+          )}
+        </div>
+
+        {formError && <p role="alert" className="mb-5 border border-charcoal/20 bg-white p-4 text-sm">{formError}</p>}
+
+        <form onSubmit={handleSave} noValidate>
+          <fieldset disabled={saving} className="space-y-6">
+          <section className="space-y-5 border border-charcoal/15 bg-white p-4 sm:p-6">
+            <h2 className="text-xl font-semibold">Details</h2>
+            <div>
+              <label htmlFor="product-name" className="mb-2 block text-sm font-medium">Name *</label>
+              <input
+                id="product-name"
+                data-field-key="name"
+                required
+                maxLength={120}
+                value={form.name}
+                onChange={(event) => updateField('name', event.target.value)}
+                aria-invalid={Boolean(fieldErrors.name)}
+                aria-describedby={fieldErrors.name ? 'name-error' : undefined}
+                className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+              />
+              {addFieldError('name', fieldErrors.name)}
+              <p className="mt-1 text-xs text-muted">{form.name.length}/120</p>
+            </div>
+
+            <div>
+              <label htmlFor="product-slug" className="mb-2 block text-sm font-medium">Slug *</label>
+              <input
+                id="product-slug"
+                data-field-key="slug"
+                required
+                value={form.slug}
+                onChange={(event) => {
+                  setSlugEdited(true)
+                  updateField('slug', event.target.value)
+                }}
+                aria-invalid={Boolean(fieldErrors.slug)}
+                aria-describedby={fieldErrors.slug ? 'slug-error' : undefined}
+                autoComplete="off"
+                className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+              />
+              {addFieldError('slug', fieldErrors.slug)}
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+              <div>
+                <label htmlFor="product-category" className="mb-2 block text-sm font-medium">Category</label>
+                <select
+                  id="product-category"
+                  value={form.category_id}
+                  onChange={(event) => updateField('category_id', event.target.value)}
+                  className="h-11 w-full border border-charcoal/20 bg-white px-3 text-base focus:border-charcoal focus:outline-none"
+                >
+                  <option value="">No category</option>
+                  {categories.map((category) => (
+                    <option key={category.id} value={category.id}>{category.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  data-field-key="categoryName"
+                  aria-label="New category name"
+                  value={categoryName}
+                  onChange={(event) => {
+                    setCategoryName(event.target.value)
+                    setCategoryError('')
+                  }}
+                  placeholder="New category"
+                  className="h-11 min-w-0 flex-1 border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none sm:w-48"
+                />
+                <button
+                  type="button"
+                  onClick={addCategory}
+                  disabled={addingCategory}
+                  className="min-h-11 shrink-0 border border-charcoal/20 px-3 text-sm font-medium disabled:opacity-50"
+                >
+                  {addingCategory ? 'Adding…' : 'Add category'}
+                </button>
+              </div>
+            </div>
+            {categoryError && <p role="alert" className="text-sm">{categoryError}</p>}
+
+            <div>
+              <label htmlFor="product-short-description" className="mb-2 block text-sm font-medium">Short description</label>
+              <input
+                id="product-short-description"
+                data-field-key="short_description"
+                maxLength={160}
+                value={form.short_description}
+                onChange={(event) => updateField('short_description', event.target.value)}
+                aria-invalid={Boolean(fieldErrors.short_description)}
+                aria-describedby={fieldErrors.short_description ? 'short_description-error' : undefined}
+                className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+              />
+              {addFieldError('short_description', fieldErrors.short_description)}
+              <p className="mt-1 text-xs text-muted">{form.short_description.length}/160</p>
+            </div>
+
+            <div>
+              <label htmlFor="product-description" className="mb-2 block text-sm font-medium">Description</label>
+              <textarea
+                id="product-description"
+                value={form.description}
+                onChange={(event) => updateField('description', event.target.value)}
+                rows="4"
+                className="w-full border border-charcoal/20 px-3 py-2 text-base focus:border-charcoal focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="product-details" className="mb-2 block text-sm font-medium">Fit, materials and care</label>
+              <textarea
+                id="product-details"
+                value={form.details}
+                onChange={(event) => updateField('details', event.target.value)}
+                rows="4"
+                className="w-full border border-charcoal/20 px-3 py-2 text-base focus:border-charcoal focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="product-tags" className="mb-2 block text-sm font-medium">Tags</label>
+              <input
+                id="product-tags"
+                value={form.tags}
+                onChange={(event) => updateField('tags', event.target.value)}
+                placeholder="streetwear, essentials"
+                className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+              />
+              <p className="mt-1 text-xs text-muted">Comma-separated; tags are trimmed and stored lowercase.</p>
+            </div>
+          </section>
+
+          <section className="space-y-5 border border-charcoal/15 bg-white p-4 sm:p-6">
+            <h2 className="text-xl font-semibold">Pricing</h2>
+            <div className="grid gap-5 sm:grid-cols-2">
+              <div>
+                <label htmlFor="product-base-price" className="mb-2 block text-sm font-medium">Base price ($) *</label>
+                <input
+                  id="product-base-price"
+                  data-field-key="base_price"
+                  type="number"
+                  min="0"
+                  max="100000"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={form.base_price}
+                  onChange={(event) => updateField('base_price', event.target.value)}
+                  aria-invalid={Boolean(fieldErrors.base_price)}
+                  aria-describedby={fieldErrors.base_price ? 'base_price-error' : undefined}
+                  className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+                />
+                {addFieldError('base_price', fieldErrors.base_price)}
+                {basePriceCents != null && (
+                  <p className="mt-1 text-xs text-muted">Current base price: {formatPrice(basePriceCents)}</p>
+                )}
+              </div>
+              <div>
+                <label htmlFor="product-compare-price" className="mb-2 block text-sm font-medium">Compare-at price ($)</label>
+                <input
+                  id="product-compare-price"
+                  data-field-key="compare_at_price"
+                  type="number"
+                  min="0"
+                  max="100000"
+                  step="0.01"
+                  inputMode="decimal"
+                  value={form.compare_at_price}
+                  onChange={(event) => updateField('compare_at_price', event.target.value)}
+                  aria-invalid={Boolean(fieldErrors.compare_at_price)}
+                  aria-describedby={fieldErrors.compare_at_price ? 'compare_at_price-error' : undefined}
+                  className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+                />
+                {addFieldError('compare_at_price', fieldErrors.compare_at_price)}
+                {comparePriceCents != null && (
+                  <p className="mt-1 text-xs text-muted">Compare-at: {formatPrice(comparePriceCents)}</p>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="space-y-3 border border-charcoal/15 bg-white p-4 sm:p-6">
+            <h2 className="text-xl font-semibold">Status</h2>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={form.is_active}
+                onClick={() => updateField('is_active', !form.is_active)}
+                className={`min-h-11 w-full border px-4 text-sm font-medium sm:w-36 ${form.is_active ? 'border-charcoal bg-charcoal text-bone' : 'border-charcoal/20 bg-white text-charcoal'}`}
+              >
+                {form.is_active ? 'Active' : 'Draft'}
+              </button>
+              <p className="text-sm text-muted">Draft products are hidden from customers.</p>
+            </div>
+          </section>
+
+          <section className="space-y-5 border border-charcoal/15 bg-white p-4 sm:p-6">
+            <div>
+              <h2 className="text-xl font-semibold">Variants</h2>
+              <p className="mt-1 text-sm text-muted">Add at least one size/color variant, or use one standard row.</p>
+            </div>
+
+            <div className="grid gap-3 border border-charcoal/10 bg-bone p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end sm:p-4">
+              <div>
+                <label htmlFor="variant-sizes" className="mb-2 block text-sm font-medium">Sizes</label>
+                <input
+                  id="variant-sizes"
+                  data-field-key="sizesInput"
+                  value={sizesInput}
+                  onChange={(event) => setSizesInput(event.target.value)}
+                  placeholder="S, M, L, XL"
+                  className="h-11 w-full border border-charcoal/20 bg-white px-3 text-base"
+                />
+              </div>
+              <div>
+                <label htmlFor="variant-colors" className="mb-2 block text-sm font-medium">Colors</label>
+                <input
+                  id="variant-colors"
+                  value={colorsInput}
+                  onChange={(event) => setColorsInput(event.target.value)}
+                  placeholder="Black, Bone"
+                  className="h-11 w-full border border-charcoal/20 bg-white px-3 text-base"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={generateVariants}
+                className="min-h-11 border border-charcoal/20 bg-white px-4 text-sm font-medium"
+              >
+                Generate variants
+              </button>
+              {variantHelperMessage && <p role="status" className="text-sm sm:col-span-3">{variantHelperMessage}</p>}
+            </div>
+
+            {fieldErrors.variants && <p role="alert" className="text-sm">{fieldErrors.variants}</p>}
+
+            <div className="space-y-4">
+              {form.variants.map((variant, index) => {
+                const rowErrors = (fieldName) => fieldErrors[`variant.${variant.key}.${fieldName}`]
+                const fieldId = (fieldName) => `variant-${variant.key}-${fieldName}`
+
+                return (
+                  <article key={variant.key} className="space-y-4 border border-charcoal/15 p-3 sm:p-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="font-medium">Variant {index + 1}</h3>
+                      <button
+                        type="button"
+                        onClick={() => removeVariant(variant.key)}
+                        disabled={form.variants.length <= 1}
+                        className="min-h-11 border border-charcoal/20 px-3 text-sm disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                      {[
+                        ['size', 'Size', 'e.g. M'],
+                        ['color', 'Color', 'e.g. Black'],
+                        ['sku', 'SKU', 'Unique SKU'],
+                        ['stock_quantity', 'Stock quantity', '0'],
+                        ['low_stock_threshold', 'Low-stock threshold', '5'],
+                        ['price_override', 'Price override ($)', 'Optional'],
+                      ].map(([fieldName, label, placeholder]) => {
+                        const numeric = ['stock_quantity', 'low_stock_threshold', 'price_override'].includes(fieldName)
+                        const refName = `variant.${variant.key}.${fieldName}`
+                        return (
+                          <div key={fieldName}>
+                            <label htmlFor={fieldId(fieldName)} className="mb-2 block text-sm font-medium">{label}</label>
+                            <input
+                              id={fieldId(fieldName)}
+                              data-field-key={refName}
+                              data-variant-first={index === 0 && fieldName === 'size' ? 'true' : undefined}
+                              type={numeric ? 'number' : 'text'}
+                              min={fieldName === 'price_override' ? '0' : numeric ? '0' : undefined}
+                              max={numeric ? '100000' : undefined}
+                              step={fieldName === 'price_override' ? '0.01' : numeric ? '1' : undefined}
+                              inputMode={numeric ? 'decimal' : undefined}
+                              value={variant[fieldName]}
+                              onChange={(event) => updateVariant(variant.key, fieldName, event.target.value)}
+                              placeholder={placeholder}
+                              aria-invalid={Boolean(rowErrors(fieldName))}
+                              aria-describedby={rowErrors(fieldName) ? `${fieldId(fieldName)}-error` : undefined}
+                              className="h-11 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
+                            />
+                            {rowErrors(fieldName) && (
+                              <p id={`${fieldId(fieldName)}-error`} role="alert" className="mt-1 text-sm">
+                                {rowErrors(fieldName)}
+                              </p>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={addVariant}
+              className="min-h-11 w-full border border-charcoal/20 px-4 text-sm font-medium sm:w-auto"
+            >
+              Add row
+            </button>
+          </section>
+
+          <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+            <Link
+              to="/admin"
+              className="inline-flex min-h-11 items-center justify-center border border-charcoal/20 px-5 text-sm font-medium"
+            >
+              Back to products
+            </Link>
+            <button
+              type="submit"
+              disabled={saving}
+              className="min-h-11 bg-charcoal px-6 text-sm font-medium uppercase tracking-[0.16em] text-bone disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {submitLabel}
+            </button>
+          </div>
+          </fieldset>
+        </form>
+
+        {deleteOpen && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 px-4 py-6">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-product-title"
+              className="w-full max-w-md border border-charcoal/15 bg-white p-5 sm:p-7"
+            >
+              <h2 id="delete-product-title" className="text-xl font-bold">Delete product?</h2>
+              <p className="mt-3 text-sm text-muted">
+                Type <strong className="text-charcoal">{savedProductName}</strong> to confirm. Its variants will also be deleted.
+              </p>
+              <label htmlFor="delete-confirmation" className="mt-5 block text-sm font-medium">
+                Product name
+              </label>
+              <input
+                id="delete-confirmation"
+                value={deleteConfirmation}
+                onChange={(event) => setDeleteConfirmation(event.target.value)}
+                className="mt-2 h-11 w-full border border-charcoal/20 px-3 text-base"
+              />
+              {deleteError && <p role="alert" className="mt-3 text-sm">{deleteError}</p>}
+              <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => setDeleteOpen(false)}
+                  disabled={saving}
+                  className="min-h-11 border border-charcoal/20 px-4 text-sm"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDelete}
+                  disabled={saving || deleteConfirmation !== savedProductName}
+                  className="min-h-11 bg-charcoal px-4 text-sm font-medium text-bone disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {saving ? 'Deleting…' : 'Delete product'}
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {blockerActive && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 px-4 py-6">
+            <section
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="unsaved-changes-title"
+              className="w-full max-w-md border border-charcoal/15 bg-white p-5 sm:p-7"
+            >
+              <h2 id="unsaved-changes-title" className="text-xl font-bold">Unsaved changes</h2>
+              <p className="mt-3 text-sm text-muted">Leave this page and discard your changes?</p>
+              <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => blocker.reset()}
+                  className="min-h-11 border border-charcoal/20 px-4 text-sm"
+                >
+                  Stay
+                </button>
+                <button
+                  type="button"
+                  onClick={() => blocker.proceed()}
+                  className="min-h-11 bg-charcoal px-4 text-sm font-medium text-bone"
+                >
+                  Leave page
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+      </div>
+    </main>
+  )
+}
+
+export default AdminProductForm
