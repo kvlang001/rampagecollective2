@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useBlocker, useNavigate } from 'react-router-dom'
 import {
   deleteProduct,
@@ -12,6 +12,14 @@ import {
 } from '../../lib/adminProductEditor'
 import { formatPrice } from '../../lib/products'
 import { getErrorMessage } from '../../lib/getErrorMessage'
+import {
+  MAX_PRODUCT_IMAGE_BYTES,
+  MAX_PRODUCT_IMAGES,
+  removeAllProductImages,
+  removeProductImagePaths,
+  removeProductImageUrls,
+  uploadProductImage,
+} from '../../lib/adminProductImages'
 import {
   createSkuSuggestion,
   formatCentsForInput,
@@ -49,7 +57,30 @@ const createEmptyForm = () => ({
   variants: [createEmptyVariant()],
 })
 
-const serializeForm = (form) => JSON.stringify(form)
+const serializeProductFields = (form) => {
+  const productFields = { ...form }
+  delete productFields.variants
+  return JSON.stringify(productFields)
+}
+const serializeVariants = (variants) => JSON.stringify(variants)
+const serializePhotos = (photos) => JSON.stringify(photos.map((photo) => (
+  photo.kind === 'existing'
+    ? { key: photo.key, kind: photo.kind, url: photo.url }
+    : {
+      key: photo.key,
+      kind: photo.kind,
+      name: photo.file.name,
+      size: photo.file.size,
+      lastModified: photo.file.lastModified,
+    }
+)))
+
+const existingPhoto = (url) => ({
+  key: makeRowKey(),
+  kind: 'existing',
+  url,
+  previewUrl: url,
+})
 
 const detailsToText = (details) => {
   if (typeof details === 'string') return details
@@ -68,7 +99,7 @@ const variantFromDatabase = (variant) => ({
   price_override: formatCentsForInput(variant.price_override_cents),
 })
 
-const createSavePayload = (form, includeImages) => {
+const createSavePayload = (form, images, includeImages) => {
   const product = {
     category_id: form.category_id || null,
     name: form.name.trim(),
@@ -82,10 +113,10 @@ const createSavePayload = (form, includeImages) => {
       ? parseDollarsToCents(form.compare_at_price)
       : null,
     is_active: form.is_active,
+    images,
   }
 
   if (includeImages) {
-    product.images = []
     product.is_featured = false
     product.featured_order = null
   }
@@ -124,13 +155,25 @@ class SaveStepError extends Error {
   }
 }
 
+class ImageUploadFailure extends Error {
+  constructor(originalError, uploadedPaths) {
+    super(originalError?.message ?? 'Image upload failed.')
+    this.originalError = originalError
+    this.uploadedPaths = uploadedPaths
+  }
+}
+
 function AdminProductForm({ mode, productId }) {
   const isEdit = mode === 'edit'
   const navigate = useNavigate()
   const [form, setForm] = useState(createEmptyForm)
+  const [photos, setPhotos] = useState([])
   const [categories, setCategories] = useState([])
   const [originalVariants, setOriginalVariants] = useState([])
-  const [baseline, setBaseline] = useState(() => serializeForm(form))
+  const [originalImages, setOriginalImages] = useState([])
+  const [productBaseline, setProductBaseline] = useState(() => serializeProductFields(form))
+  const [variantBaseline, setVariantBaseline] = useState(() => serializeVariants(form.variants))
+  const [photoBaseline, setPhotoBaseline] = useState(() => serializePhotos([]))
   const [slugEdited, setSlugEdited] = useState(isEdit)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
@@ -140,6 +183,9 @@ function AdminProductForm({ mode, productId }) {
   const [fieldErrors, setFieldErrors] = useState({})
   const [formError, setFormError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [photoError, setPhotoError] = useState('')
+  const [uploadProgress, setUploadProgress] = useState('')
+  const [isDragging, setIsDragging] = useState(false)
   const [categoryName, setCategoryName] = useState('')
   const [categoryError, setCategoryError] = useState('')
   const [addingCategory, setAddingCategory] = useState(false)
@@ -149,6 +195,13 @@ function AdminProductForm({ mode, productId }) {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteConfirmation, setDeleteConfirmation] = useState('')
   const [deleteError, setDeleteError] = useState('')
+  const objectUrlsRef = useRef(new Set())
+  const fileInputRef = useRef(null)
+
+  useEffect(() => () => {
+    objectUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    objectUrlsRef.current.clear()
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -192,17 +245,29 @@ function AdminProductForm({ mode, productId }) {
             color: variant.color ?? null,
             price_override_cents: variant.price_override_cents ?? null,
           }))
+          const imageUrls = Array.isArray(product.images)
+            ? product.images.filter((url) => typeof url === 'string')
+            : []
+          const nextPhotos = imageUrls.map(existingPhoto)
 
           setForm(nextForm)
+          setPhotos(nextPhotos)
           setOriginalVariants(original)
-          setBaseline(serializeForm(nextForm))
+          setOriginalImages(imageUrls)
+          setProductBaseline(serializeProductFields(nextForm))
+          setVariantBaseline(serializeVariants(nextForm.variants))
+          setPhotoBaseline(serializePhotos(nextPhotos))
           setSavedProductName(product.name ?? '')
           setSlugEdited(true)
         } else {
           const nextForm = createEmptyForm()
           setForm(nextForm)
+          setPhotos([])
           setOriginalVariants([])
-          setBaseline(serializeForm(nextForm))
+          setOriginalImages([])
+          setProductBaseline(serializeProductFields(nextForm))
+          setVariantBaseline(serializeVariants(nextForm.variants))
+          setPhotoBaseline(serializePhotos([]))
           setSavedProductName('')
         }
       } catch (error) {
@@ -218,7 +283,15 @@ function AdminProductForm({ mode, productId }) {
     }
   }, [isEdit, productId, loadAttempt])
 
-  const isDirty = !loading && !loadError && !saving && !notFound && serializeForm(form) !== baseline
+  const isDirty = !loading
+    && !loadError
+    && !saving
+    && !notFound
+    && (
+      serializeProductFields(form) !== productBaseline
+      || serializeVariants(form.variants) !== variantBaseline
+      || serializePhotos(photos) !== photoBaseline
+    )
   const blocker = useBlocker(isDirty)
   const basePriceCents = parseDollarsToCents(form.base_price)
 
@@ -240,6 +313,81 @@ function AdminProductForm({ mode, productId }) {
         ? document.querySelector('[data-field-key^="variant."][data-variant-first="true"]')
         : null)
     field?.focus()
+  }
+
+  const addPhotoFiles = (files) => {
+    const additions = []
+    const rejected = []
+    let remainingSlots = MAX_PRODUCT_IMAGES - photos.length
+
+    for (const file of files) {
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+        rejected.push(`${file.name}: Only JPEG, PNG, and WebP images are allowed.`)
+        continue
+      }
+      if (file.size > MAX_PRODUCT_IMAGE_BYTES) {
+        rejected.push(`${file.name}: The file exceeds the 5 MB limit.`)
+        continue
+      }
+      if (remainingSlots <= 0) {
+        rejected.push(`${file.name}: A product can have at most ${MAX_PRODUCT_IMAGES} photos.`)
+        continue
+      }
+
+      try {
+        const previewUrl = URL.createObjectURL(file)
+        objectUrlsRef.current.add(previewUrl)
+        additions.push({
+          key: makeRowKey(),
+          kind: 'new',
+          file,
+          previewUrl,
+        })
+        remainingSlots -= 1
+      } catch {
+        rejected.push(`${file.name}: A preview could not be created.`)
+      }
+    }
+
+    if (additions.length > 0) {
+      setPhotos((current) => [...current, ...additions])
+    }
+    setPhotoError(rejected.join('\n'))
+  }
+
+  const handlePhotoPickerChange = (event) => {
+    addPhotoFiles(Array.from(event.currentTarget.files ?? []))
+    event.currentTarget.value = ''
+  }
+
+  const removePhoto = (key) => {
+    const photo = photos.find((item) => item.key === key)
+    if (photo?.kind === 'new') {
+      if (objectUrlsRef.current.delete(photo.previewUrl)) {
+        URL.revokeObjectURL(photo.previewUrl)
+      }
+    }
+    setPhotos((current) => current.filter((item) => item.key !== key))
+  }
+
+  const movePhoto = (index, destination) => {
+    if (destination < 0 || destination >= photos.length) return
+    setPhotos((current) => {
+      const next = [...current]
+      const [photo] = next.splice(index, 1)
+      next.splice(destination, 0, photo)
+      return next
+    })
+  }
+
+  const makePhotoMain = (index) => {
+    if (index === 0) return
+    setPhotos((current) => {
+      const next = [...current]
+      const [photo] = next.splice(index, 1)
+      next.unshift(photo)
+      return next
+    })
   }
 
   const updateField = (fieldName, value) => {
@@ -452,7 +600,7 @@ function AdminProductForm({ mode, productId }) {
     }
 
     return {
-      product: createSavePayload(form, !isEdit),
+      product: createSavePayload(form, [], !isEdit),
       variants: form.variants.map(createVariantPayload),
       baseCents,
       compareCents,
@@ -468,25 +616,104 @@ function AdminProductForm({ mode, productId }) {
     }
   }
 
+  const uploadNewPhotos = async (targetProductId) => {
+    const newPhotos = photos.filter((photo) => photo.kind === 'new')
+    const uploaded = new Map()
+    const paths = []
+
+    for (let index = 0; index < newPhotos.length; index += 1) {
+      const photo = newPhotos[index]
+      setUploadProgress(`Uploading ${index + 1} of ${newPhotos.length}…`)
+
+      try {
+        const result = await uploadProductImage(targetProductId, photo.file)
+        paths.push(result.path)
+        uploaded.set(photo.key, result)
+      } catch (error) {
+        throw new ImageUploadFailure(error, paths)
+      }
+    }
+
+    return {
+      paths,
+      photos: photos.map((photo) => {
+        if (photo.kind !== 'new') return photo
+        const result = uploaded.get(photo.key)
+        return {
+          key: photo.key,
+          kind: 'existing',
+          url: result.url,
+          previewUrl: result.url,
+        }
+      }),
+    }
+  }
+
   const handleSave = async (event) => {
     event.preventDefault()
     setFormError('')
+    setPhotoError('')
     const validated = validate()
     if (!validated) return
 
+    if (!isEdit && !globalThis.crypto?.randomUUID) {
+      setFormError('Saving product failed: A secure browser context is required to create products.')
+      return
+    }
+
     setSaving(true)
+    setUploadProgress('')
+    let uploadedPaths = []
+    let productImagesCommitted = false
+    let uploadedCleanupError = null
+    let photoCleanupWarning = ''
+    let targetProductId = productId
+
     try {
-      if (!isEdit) {
-        if (!globalThis.crypto?.randomUUID) {
-          throw new SaveStepError('product', new Error('A secure browser context is required to create products.'))
+      if (!isEdit) targetProductId = globalThis.crypto.randomUUID()
+      let uploadResult
+      try {
+        uploadResult = await uploadNewPhotos(targetProductId)
+      } catch (error) {
+        const originalError = error instanceof ImageUploadFailure
+          ? error.originalError
+          : error
+        const pathsToRemove = error instanceof ImageUploadFailure
+          ? error.uploadedPaths
+          : []
+        let cleanupError = null
+
+        if (pathsToRemove.length > 0) {
+          try {
+            await removeProductImagePaths(targetProductId, pathsToRemove)
+          } catch (removeError) {
+            logDatabaseError(removeError)
+            cleanupError = removeError
+          }
         }
 
-        const newProductId = globalThis.crypto.randomUUID()
+        setFormError(
+          `Image upload failed: ${getErrorMessage(originalError)}${
+            cleanupError ? ` Cleanup failed: ${getErrorMessage(cleanupError)}` : ''
+          }`,
+        )
+        return
+      }
+
+      uploadedPaths = uploadResult.paths
+      const imageUrls = uploadResult.photos.map((photo) => photo.url)
+      const productPayload = { ...validated.product, images: imageUrls }
+      setUploadProgress('Saving product…')
+
+      if (!isEdit) {
+        const newProductId = targetProductId
         await saveWithStep('product', () => insertProduct({
           id: newProductId,
-          ...validated.product,
+          ...productPayload,
         }), 'slug')
+        productImagesCommitted = true
 
+        setUploadProgress('Saving variants…')
         try {
           await insertProductVariants(newProductId, validated.variants)
         } catch (error) {
@@ -494,6 +721,7 @@ function AdminProductForm({ mode, productId }) {
           let rollbackError = null
           try {
             await deleteProduct(newProductId)
+            productImagesCommitted = false
           } catch (cleanupError) {
             logDatabaseError(cleanupError)
             rollbackError = cleanupError
@@ -501,22 +729,67 @@ function AdminProductForm({ mode, productId }) {
           throw new SaveStepError('variants', error, rollbackError, 'variant')
         }
       } else {
-        await saveWithStep('product', () => updateProduct(productId, validated.product), 'slug')
+        await saveWithStep('product', () => updateProduct(productId, productPayload), 'slug')
+        productImagesCommitted = true
+
+        const savedPhotos = uploadResult.photos
+        const savedImageUrls = savedPhotos.map((photo) => photo.url)
+        photos
+          .filter((photo) => photo.kind === 'new')
+          .forEach((photo) => {
+            if (objectUrlsRef.current.delete(photo.previewUrl)) {
+              URL.revokeObjectURL(photo.previewUrl)
+            }
+          })
+        setPhotos(savedPhotos)
+        setOriginalImages(savedImageUrls)
+        setProductBaseline(serializeProductFields(form))
+        setPhotoBaseline(serializePhotos(savedPhotos))
+
+        const savedUrlSet = new Set(savedImageUrls)
+        const removedImageUrls = originalImages.filter((url) => !savedUrlSet.has(url))
+        if (removedImageUrls.length > 0) {
+          setUploadProgress('Cleaning up removed photos…')
+          try {
+            await removeProductImageUrls(productId, removedImageUrls)
+          } catch (error) {
+            logDatabaseError(error)
+            photoCleanupWarning = `Warning: some removed image files may remain. ${getErrorMessage(error)}`
+          }
+        }
+
+        setUploadProgress('Saving variants…')
         await saveWithStep(
           'variants',
           () => syncProductVariants(productId, validated.variants, originalVariants),
           'variant',
         )
+        setVariantBaseline(serializeVariants(form.variants))
       }
 
-      setBaseline(serializeForm(form))
-      navigate('/admin', { replace: true, state: { message: 'Product saved.' } })
+      const successMessage = photoCleanupWarning
+        ? `Product saved. ${photoCleanupWarning}`
+        : 'Product saved.'
+      navigate('/admin', { replace: true, state: { message: successMessage } })
     } catch (error) {
+      if (!productImagesCommitted && uploadedPaths.length > 0) {
+        try {
+          await removeProductImagePaths(targetProductId, uploadedPaths)
+        } catch (cleanupError) {
+          logDatabaseError(cleanupError)
+          uploadedCleanupError = cleanupError
+        }
+      }
+
       if (error instanceof SaveStepError) {
         let message = getDatabaseErrorMessage(error.originalError, error.context)
         if (error.rollbackError) {
           message += ` Product rollback failed: ${getErrorMessage(error.rollbackError)}`
         }
+        if (uploadedCleanupError) {
+          message += ` Uploaded photo cleanup failed: ${getErrorMessage(uploadedCleanupError)}`
+        }
+        if (photoCleanupWarning) message += ` ${photoCleanupWarning}`
         setFormError(`Saving ${error.step} failed: ${message}`)
       } else {
         logDatabaseError(error)
@@ -524,6 +797,7 @@ function AdminProductForm({ mode, productId }) {
       }
     } finally {
       setSaving(false)
+      setUploadProgress('')
     }
   }
 
@@ -536,13 +810,28 @@ function AdminProductForm({ mode, productId }) {
   const handleDelete = async () => {
     setDeleteError('')
     setSaving(true)
+    setUploadProgress('Removing product photos…')
+    let photoWarning = ''
+
     try {
+      try {
+        await removeAllProductImages(productId)
+      } catch (error) {
+        logDatabaseError(error)
+        photoWarning = ` Warning: some image files may remain. ${getErrorMessage(error)}`
+      }
+
       await deleteProduct(productId)
-      navigate('/admin', { replace: true, state: { message: 'Product deleted.' } })
+      navigate('/admin', {
+        replace: true,
+        state: { message: `Product deleted.${photoWarning}` },
+      })
     } catch (error) {
       logDatabaseError(error)
-      setDeleteError(`Deleting product failed: ${getErrorMessage(error)}`)
+      setDeleteError(`Deleting product failed: ${getErrorMessage(error)}${photoWarning}`)
+    } finally {
       setSaving(false)
+      setUploadProgress('')
     }
   }
 
@@ -615,6 +904,11 @@ function AdminProductForm({ mode, productId }) {
         </div>
 
         {formError && <p role="alert" className="mb-5 border border-charcoal/20 bg-white p-4 text-sm">{formError}</p>}
+        {uploadProgress && (
+          <p role="status" aria-live="polite" className="mb-5 border border-charcoal/15 bg-white p-4 text-sm">
+            {uploadProgress}
+          </p>
+        )}
 
         <form onSubmit={handleSave} noValidate>
           <fieldset disabled={saving} className="space-y-6">
@@ -744,6 +1038,116 @@ function AdminProductForm({ mode, productId }) {
               />
               <p className="mt-1 text-xs text-muted">Comma-separated; tags are trimmed and stored lowercase.</p>
             </div>
+          </section>
+
+          <section className="space-y-5 border border-charcoal/15 bg-white p-4 sm:p-6">
+            <div>
+              <h2 className="text-xl font-semibold">Photos</h2>
+              <p className="mt-1 text-sm text-muted">JPEG, PNG, or WebP; up to 5 MB each and 8 photos total.</p>
+            </div>
+
+            <div
+              onDragOver={(event) => {
+                event.preventDefault()
+                setIsDragging(true)
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setIsDragging(false)
+              }}
+              onDrop={(event) => {
+                event.preventDefault()
+                setIsDragging(false)
+                addPhotoFiles(Array.from(event.dataTransfer.files ?? []))
+              }}
+              className={`flex min-h-36 flex-col items-center justify-center gap-3 border border-dashed px-4 py-6 text-center ${
+                isDragging ? 'border-charcoal bg-bone' : 'border-charcoal/30'
+              }`}
+            >
+              <p className="text-sm text-muted">Drop photos here, or choose files from your device.</p>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                capture="environment"
+                multiple
+                aria-label="Choose product photos"
+                onChange={handlePhotoPickerChange}
+                className="sr-only"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-11 border border-charcoal/20 px-5 text-sm font-medium"
+              >
+                Choose photos
+              </button>
+            </div>
+
+            {photoError && (
+              <p role="alert" className="whitespace-pre-line text-sm text-charcoal">{photoError}</p>
+            )}
+
+            {photos.length > 0 && (
+              <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+                {photos.map((photo, index) => (
+                  <li key={photo.key} className="min-w-0 border border-charcoal/15 bg-white p-2">
+                    <div className="relative">
+                      <img
+                        src={photo.previewUrl}
+                        alt={`Product photo ${index + 1}`}
+                        className="h-32 w-full bg-bone object-cover"
+                      />
+                      {index === 0 && (
+                        <span className="absolute left-2 top-2 bg-charcoal px-2 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-bone">
+                          Main photo
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-2 flex min-h-5 items-center justify-between gap-2 text-[10px] text-muted">
+                      <span className="truncate">{photo.kind === 'new' ? photo.file.name : 'Saved photo'}</span>
+                      {photo.kind === 'new' && <span className="shrink-0">Not saved yet</span>}
+                    </div>
+                    <div className="mt-2 grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        aria-label={`Move photo ${index + 1} earlier`}
+                        onClick={() => movePhoto(index, index - 1)}
+                        disabled={index === 0}
+                        className="min-h-11 border border-charcoal/20 px-1 text-[11px] disabled:opacity-40"
+                      >
+                        Earlier
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Move photo ${index + 1} later`}
+                        onClick={() => movePhoto(index, index + 1)}
+                        disabled={index === photos.length - 1}
+                        className="min-h-11 border border-charcoal/20 px-1 text-[11px] disabled:opacity-40"
+                      >
+                        Later
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Make photo ${index + 1} the main photo`}
+                        onClick={() => makePhotoMain(index)}
+                        disabled={index === 0}
+                        className="min-h-11 border border-charcoal/20 px-1 text-[11px] disabled:opacity-40"
+                      >
+                        Make main
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Remove photo ${index + 1}`}
+                        onClick={() => removePhoto(photo.key)}
+                        className="min-h-11 border border-charcoal/20 px-1 text-[11px]"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
           </section>
 
           <section className="space-y-5 border border-charcoal/15 bg-white p-4 sm:p-6">
