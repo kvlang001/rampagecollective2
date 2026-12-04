@@ -4,11 +4,16 @@ import Footer from './components/Footer'
 import CookieConsent from './components/CookieConsent'
 import { getPageTitle } from './seo'
 import ProtectedAdminRoute from './auth/ProtectedAdminRoute'
+import AdminErrorProvider from './components/admin/AdminErrorProvider'
+import AdminRouteBoundary from './components/admin/AdminRouteBoundary'
 
 const AdminLoginPage = lazy(() => import('./pages/admin/AdminLogin'))
 const AdminDashboardPage = lazy(() => import('./pages/admin/AdminDashboard'))
 const AdminProductNewPage = lazy(() => import('./pages/admin/AdminProductNew'))
 const AdminProductEditPage = lazy(() => import('./pages/admin/AdminProductEdit'))
+const AdminErrorTestPage = import.meta.env.DEV
+  ? lazy(() => import('./pages/admin/AdminErrorTest'))
+  : null
 const HomePage = lazy(() => import('./pages/Home'))
 const ShopPage = lazy(() => import('./pages/Shop'))
 const ProductDetailPage = lazy(() => import('./pages/ProductDetail'))
@@ -148,6 +153,16 @@ function StorefrontLayout() {
   )
 }
 
+function AdminRouteLayout() {
+  return (
+    <AdminRouteBoundary>
+      <AdminErrorProvider>
+        <Outlet />
+      </AdminErrorProvider>
+    </AdminRouteBoundary>
+  )
+}
+
 function App() {
   const location = useLocation()
 
@@ -173,45 +188,53 @@ function App() {
   return (
     <Routes>
       <Route
-        path="/admin/login"
-        element={(
-          <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
-            <AdminLoginPage />
-          </Suspense>
-        )}
-      />
-      <Route
         path="/admin"
-        element={(
-          <ProtectedAdminRoute>
-            <Outlet />
-          </ProtectedAdminRoute>
-        )}
+        element={<AdminRouteLayout />}
       >
         <Route
-          index
+          path="login"
           element={(
             <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
-              <AdminDashboardPage />
+              <AdminLoginPage />
             </Suspense>
           )}
         />
-        <Route
-          path="products/new"
-          element={(
-            <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
-              <AdminProductNewPage />
-            </Suspense>
+        <Route element={<ProtectedAdminRoute><Outlet /></ProtectedAdminRoute>}>
+          <Route
+            index
+            element={(
+              <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
+                <AdminDashboardPage />
+              </Suspense>
+            )}
+          />
+          <Route
+            path="products/new"
+            element={(
+              <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
+                <AdminProductNewPage />
+              </Suspense>
+            )}
+          />
+          <Route
+            path="products/:id/edit"
+            element={(
+              <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
+                <AdminProductEditPage />
+              </Suspense>
+            )}
+          />
+          {import.meta.env.DEV && (
+            <Route
+              path="__error-test"
+              element={(
+                <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
+                  <AdminErrorTestPage />
+                </Suspense>
+              )}
+            />
           )}
-        />
-        <Route
-          path="products/:id/edit"
-          element={(
-            <Suspense fallback={<div className="flex min-h-screen items-center justify-center bg-bone text-charcoal">Loading…</div>}>
-              <AdminProductEditPage />
-            </Suspense>
-          )}
-        />
+        </Route>
       </Route>
       <Route element={<StorefrontLayout />}>
         <Route path="/" element={<HomePage />} />

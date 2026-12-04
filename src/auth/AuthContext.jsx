@@ -3,6 +3,13 @@ import { supabase } from '../lib/supabase'
 
 const AuthContext = createContext(null)
 
+const reportAdminAuthError = (error, context) => {
+  if (!window.location.pathname.startsWith('/admin')) return
+  window.dispatchEvent(new CustomEvent('admin:error', {
+    detail: { error, context },
+  }))
+}
+
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null)
   const [sessionLoading, setSessionLoading] = useState(Boolean(supabase))
@@ -32,7 +39,7 @@ export function AuthProvider({ children }) {
 
         if (sessionError) {
           setError(true)
-          console.error(sessionError.message)
+          reportAdminAuthError(sessionError, 'Checking your session')
         }
 
         setSession(data?.session ?? null)
@@ -41,7 +48,7 @@ export function AuthProvider({ children }) {
       .catch((sessionError) => {
         if (active) {
           setError(true)
-          console.error(sessionError.message)
+          reportAdminAuthError(sessionError, 'Checking your session')
           setSession(null)
           setSessionLoading(false)
         }
@@ -93,7 +100,7 @@ export function AuthProvider({ children }) {
         }
 
         if (lookupError) {
-          console.error(lookupError.message)
+          reportAdminAuthError(lookupError, 'Checking admin access')
           setError(true)
           setAdminLookupResult(false)
           return
@@ -103,7 +110,7 @@ export function AuthProvider({ children }) {
       })
       .catch((lookupError) => {
         if (active) {
-          console.error(lookupError.message)
+          reportAdminAuthError(lookupError, 'Checking admin access')
           setError(true)
           setAdminLookupResult(false)
         }

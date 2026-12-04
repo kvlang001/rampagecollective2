@@ -60,7 +60,7 @@ export const updateProduct = async (productId, product) => {
     .maybeSingle()
 
   if (error) throw error
-  if (!data) throw new Error('Product was not updated.')
+  if (!data) throw Object.assign(new Error('Product update affected zero rows.'), { code: 'PGRST116' })
 }
 
 export const insertProductVariants = async (productId, variants) => {
@@ -113,7 +113,7 @@ export const syncProductVariants = async (productId, variants, originalVariants)
       .maybeSingle()
 
     if (error) throw error
-    if (!data) throw new Error('A product variant was not updated.')
+    if (!data) throw Object.assign(new Error('Product variant update affected zero rows.'), { code: 'PGRST116' })
   }
 
   const newVariants = variants
@@ -129,12 +129,16 @@ export const syncProductVariants = async (productId, variants, originalVariants)
   }
 
   if (removedIds.length > 0) {
-    const { error } = await client
+    const { data, error } = await client
       .from('product_variants')
       .delete()
       .eq('product_id', productId)
       .in('id', removedIds)
+      .select('id')
     if (error) throw error
+    if (!data?.length) {
+      throw Object.assign(new Error('Product variant delete affected zero rows.'), { code: 'PGRST116' })
+    }
   }
 }
 
@@ -147,5 +151,5 @@ export const deleteProduct = async (productId) => {
     .maybeSingle()
 
   if (error) throw error
-  if (!data) throw new Error('Product was not deleted.')
+  if (!data) throw Object.assign(new Error('Product delete affected zero rows.'), { code: 'PGRST116' })
 }

@@ -11,7 +11,9 @@ import {
   updateProduct,
 } from '../../lib/adminProductEditor'
 import { formatPrice } from '../../lib/products'
-import { getErrorMessage } from '../../lib/getErrorMessage'
+import { describeError, isExpiredSessionError } from '../../lib/getErrorMessage'
+import ErrorNotice from '../../components/admin/ErrorNotice'
+import { useAdminErrors } from '../../components/admin/AdminErrorProvider'
 import {
   MAX_PRODUCT_IMAGE_BYTES,
   MAX_PRODUCT_IMAGES,
@@ -24,7 +26,6 @@ import {
   createSkuSuggestion,
   formatCentsForInput,
   generateSlug,
-  getUniqueErrorMessage,
   parseDollarsToCents,
   parseTags,
 } from '../../lib/adminProductFormUtils'
@@ -138,26 +139,22 @@ const createVariantPayload = (variant) => ({
 
 const normalizeForComparison = (value) => String(value ?? '').trim().toLowerCase()
 
-const getDatabaseErrorMessage = (error, context) =>
-  getUniqueErrorMessage(error, context) ?? getErrorMessage(error)
-
 const logDatabaseError = (error) => {
-  console.error(error?.message ?? String(error), error?.code)
+  console.error(describeError(error).details)
 }
 
 class SaveStepError extends Error {
-  constructor(step, originalError, rollbackError = null, context = '') {
-    super(originalError?.message ?? 'The request failed.')
+  constructor(step, originalError, rollbackError = null) {
+    super('Admin save step failed.')
     this.step = step
     this.originalError = originalError
     this.rollbackError = rollbackError
-    this.context = context
   }
 }
 
 class ImageUploadFailure extends Error {
   constructor(originalError, uploadedPaths) {
-    super(originalError?.message ?? 'Image upload failed.')
+    super('Product image upload failed.')
     this.originalError = originalError
     this.uploadedPaths = uploadedPaths
   }
@@ -166,6 +163,7 @@ class ImageUploadFailure extends Error {
 function AdminProductForm({ mode, productId }) {
   const isEdit = mode === 'edit'
   const navigate = useNavigate()
+  const { showError, showSuccess, handleExpiredSession } = useAdminErrors()
   const [form, setForm] = useState(createEmptyForm)
   const [photos, setPhotos] = useState([])
   const [categories, setCategories] = useState([])
@@ -177,24 +175,24 @@ function AdminProductForm({ mode, productId }) {
   const [slugEdited, setSlugEdited] = useState(isEdit)
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
-  const [loadError, setLoadError] = useState('')
+  const [loadError, setLoadError] = useState(null)
+  const [loadErrorDismissed, setLoadErrorDismissed] = useState(false)
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [savedProductName, setSavedProductName] = useState('')
   const [fieldErrors, setFieldErrors] = useState({})
-  const [formError, setFormError] = useState('')
+  const [formError, setFormError] = useState(null)
   const [saving, setSaving] = useState(false)
-  const [photoError, setPhotoError] = useState('')
+  const [photoError, setPhotoError] = useState(null)
   const [uploadProgress, setUploadProgress] = useState('')
   const [isDragging, setIsDragging] = useState(false)
   const [categoryName, setCategoryName] = useState('')
-  const [categoryError, setCategoryError] = useState('')
+  const [categoryError, setCategoryError] = useState(null)
   const [addingCategory, setAddingCategory] = useState(false)
   const [sizesInput, setSizesInput] = useState('')
   const [colorsInput, setColorsInput] = useState('')
   const [variantHelperMessage, setVariantHelperMessage] = useState('')
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteConfirmation, setDeleteConfirmation] = useState('')
-  const [deleteError, setDeleteError] = useState('')
   const objectUrlsRef = useRef(new Set())
   const fileInputRef = useRef(null)
 
@@ -208,7 +206,8 @@ function AdminProductForm({ mode, productId }) {
 
     const loadFormData = async () => {
       setLoading(true)
-      setLoadError('')
+      setLoadError(null)
+      setLoadErrorDismissed(false)
       setNotFound(false)
 
       try {
@@ -271,7 +270,11 @@ function AdminProductForm({ mode, productId }) {
           setSavedProductName('')
         }
       } catch (error) {
-        if (active) setLoadError(getErrorMessage(error))
+        if (active) {
+          const description = describeError(error, 'Loading product editor')
+          setLoadError(description)
+          if (isExpiredSessionError(error)) handleExpiredSession(description)
+        }
       } finally {
         if (active) setLoading(false)
       }
@@ -281,7 +284,7 @@ function AdminProductForm({ mode, productId }) {
     return () => {
       active = false
     }
-  }, [isEdit, productId, loadAttempt])
+  }, [handleExpiredSession, isEdit, productId, loadAttempt])
 
   const isDirty = !loading
     && !loadError
@@ -352,7 +355,9 @@ function AdminProductForm({ mode, productId }) {
     if (additions.length > 0) {
       setPhotos((current) => [...current, ...additions])
     }
-    setPhotoError(rejected.join('\n'))
+    setPhotoError(rejected.length > 0
+      ? { message: rejected.join('\n'), details: 'Photo file validation' }
+      : null)
   }
 
   const handlePhotoPickerChange = (event) => {
@@ -414,20 +419,23 @@ function AdminProductForm({ mode, productId }) {
   const addCategory = async () => {
     const name = categoryName.trim()
     if (!name) {
-      setCategoryError('Enter a category name.')
+      setCategoryError({ message: 'Enter a category name.', details: '' })
       focusField('categoryName')
       return
     }
 
     const slug = generateSlug(name)
     if (!slug) {
-      setCategoryError('Enter a category name that can be used to create a slug.')
+      setCategoryError({
+        message: 'Enter a category name that can be used to create a slug.',
+        details: '',
+      })
       focusField('categoryName')
       return
     }
 
     setAddingCategory(true)
-    setCategoryError('')
+    setCategoryError(null)
 
     try {
       const category = await insertProductCategory(name, slug)
@@ -436,7 +444,9 @@ function AdminProductForm({ mode, productId }) {
       setCategoryName('')
     } catch (error) {
       logDatabaseError(error)
-      setCategoryError(getDatabaseErrorMessage(error, 'category slug'))
+      const description = describeError(error, 'Adding category')
+      setCategoryError(description)
+      if (isExpiredSessionError(error)) handleExpiredSession(description)
     } finally {
       setAddingCategory(false)
     }
@@ -607,12 +617,12 @@ function AdminProductForm({ mode, productId }) {
     }
   }
 
-  const saveWithStep = async (step, operation, context) => {
+  const saveWithStep = async (step, operation) => {
     try {
       await operation()
     } catch (error) {
       logDatabaseError(error)
-      throw new SaveStepError(step, error, null, context)
+      throw new SaveStepError(step, error)
     }
   }
 
@@ -651,13 +661,16 @@ function AdminProductForm({ mode, productId }) {
 
   const handleSave = async (event) => {
     event.preventDefault()
-    setFormError('')
-    setPhotoError('')
+    setFormError(null)
+    setPhotoError(null)
     const validated = validate()
     if (!validated) return
 
     if (!isEdit && !globalThis.crypto?.randomUUID) {
-      setFormError('Saving product failed: A secure browser context is required to create products.')
+      setFormError(describeError(
+        new Error('A secure browser context is required to create products.'),
+        'Saving product',
+      ))
       return
     }
 
@@ -666,7 +679,7 @@ function AdminProductForm({ mode, productId }) {
     let uploadedPaths = []
     let productImagesCommitted = false
     let uploadedCleanupError = null
-    let photoCleanupWarning = ''
+    let photoCleanupWarning = null
     let targetProductId = productId
 
     try {
@@ -692,11 +705,14 @@ function AdminProductForm({ mode, productId }) {
           }
         }
 
-        setFormError(
-          `Image upload failed: ${getErrorMessage(originalError)}${
-            cleanupError ? ` Cleanup failed: ${getErrorMessage(cleanupError)}` : ''
-          }`,
-        )
+        const description = describeError(originalError, 'Image upload failed')
+        if (cleanupError) {
+          const cleanupDescription = describeError(cleanupError, 'Cleanup failed')
+          description.message = `${description.message} ${cleanupDescription.message}`
+          description.details = `${description.details} · ${cleanupDescription.details}`
+        }
+        setFormError(description)
+        if (isExpiredSessionError(originalError)) handleExpiredSession(description)
         return
       }
 
@@ -710,7 +726,7 @@ function AdminProductForm({ mode, productId }) {
         await saveWithStep('product', () => insertProduct({
           id: newProductId,
           ...productPayload,
-        }), 'slug')
+        }))
         productImagesCommitted = true
 
         setUploadProgress('Saving variants…')
@@ -726,10 +742,10 @@ function AdminProductForm({ mode, productId }) {
             logDatabaseError(cleanupError)
             rollbackError = cleanupError
           }
-          throw new SaveStepError('variants', error, rollbackError, 'variant')
+          throw new SaveStepError('variants', error, rollbackError)
         }
       } else {
-        await saveWithStep('product', () => updateProduct(productId, productPayload), 'slug')
+        await saveWithStep('product', () => updateProduct(productId, productPayload))
         productImagesCommitted = true
 
         const savedPhotos = uploadResult.photos
@@ -754,7 +770,8 @@ function AdminProductForm({ mode, productId }) {
             await removeProductImageUrls(productId, removedImageUrls)
           } catch (error) {
             logDatabaseError(error)
-            photoCleanupWarning = `Warning: some removed image files may remain. ${getErrorMessage(error)}`
+            photoCleanupWarning = describeError(error, 'Removing old photos')
+            if (isExpiredSessionError(error)) handleExpiredSession(photoCleanupWarning)
           }
         }
 
@@ -762,15 +779,14 @@ function AdminProductForm({ mode, productId }) {
         await saveWithStep(
           'variants',
           () => syncProductVariants(productId, validated.variants, originalVariants),
-          'variant',
         )
         setVariantBaseline(serializeVariants(form.variants))
       }
 
-      const successMessage = photoCleanupWarning
-        ? `Product saved. ${photoCleanupWarning}`
-        : 'Product saved.'
-      navigate('/admin', { replace: true, state: { message: successMessage } })
+      navigate('/admin', {
+        replace: true,
+        state: { message: 'Product saved.', warning: photoCleanupWarning },
+      })
     } catch (error) {
       if (!productImagesCommitted && uploadedPaths.length > 0) {
         try {
@@ -782,18 +798,31 @@ function AdminProductForm({ mode, productId }) {
       }
 
       if (error instanceof SaveStepError) {
-        let message = getDatabaseErrorMessage(error.originalError, error.context)
+        const description = describeError(
+          error.originalError,
+          `Saving ${error.step}`,
+        )
         if (error.rollbackError) {
-          message += ` Product rollback failed: ${getErrorMessage(error.rollbackError)}`
+          const rollbackDescription = describeError(error.rollbackError, 'Product rollback failed')
+          description.message = `${description.message} ${rollbackDescription.message}`
+          description.details = `${description.details} · ${rollbackDescription.details}`
         }
         if (uploadedCleanupError) {
-          message += ` Uploaded photo cleanup failed: ${getErrorMessage(uploadedCleanupError)}`
+          const cleanupDescription = describeError(uploadedCleanupError, 'Uploaded photo cleanup failed')
+          description.message = `${description.message} ${cleanupDescription.message}`
+          description.details = `${description.details} · ${cleanupDescription.details}`
         }
-        if (photoCleanupWarning) message += ` ${photoCleanupWarning}`
-        setFormError(`Saving ${error.step} failed: ${message}`)
+        if (photoCleanupWarning) {
+          description.message += ` ${photoCleanupWarning.message}`
+          description.details = `${description.details} · ${photoCleanupWarning.details}`
+        }
+        setFormError(description)
+        if (isExpiredSessionError(error.originalError)) handleExpiredSession(description)
       } else {
         logDatabaseError(error)
-        setFormError(`Saving product failed: ${getErrorMessage(error)}`)
+        const description = describeError(error, 'Saving product')
+        setFormError(description)
+        if (isExpiredSessionError(error)) handleExpiredSession(description)
       }
     } finally {
       setSaving(false)
@@ -808,27 +837,29 @@ function AdminProductForm({ mode, productId }) {
   )
 
   const handleDelete = async () => {
-    setDeleteError('')
     setSaving(true)
     setUploadProgress('Removing product photos…')
-    let photoWarning = ''
+    let photoWarning = null
 
     try {
       try {
         await removeAllProductImages(productId)
       } catch (error) {
         logDatabaseError(error)
-        photoWarning = ` Warning: some image files may remain. ${getErrorMessage(error)}`
+        photoWarning = describeError(error, 'Removing product photos')
+        if (isExpiredSessionError(error)) handleExpiredSession(photoWarning)
       }
 
       await deleteProduct(productId)
+      showSuccess('Product deleted.')
       navigate('/admin', {
         replace: true,
-        state: { message: `Product deleted.${photoWarning}` },
+        state: { warning: photoWarning },
       })
     } catch (error) {
       logDatabaseError(error)
-      setDeleteError(`Deleting product failed: ${getErrorMessage(error)}${photoWarning}`)
+      showError(error, 'Deleting product', photoWarning?.message ?? '')
+      if (isExpiredSessionError(error)) handleExpiredSession(describeError(error, 'Deleting product'))
     } finally {
       setSaving(false)
       setUploadProgress('')
@@ -861,7 +892,13 @@ function AdminProductForm({ mode, productId }) {
             <h1 className="mt-6 text-2xl font-bold">Product not found</h1>
           ) : (
             <>
-              <p role="alert" className="mt-6 text-sm">{loadError}</p>
+              {!loadErrorDismissed && (
+                <ErrorNotice
+                  error={loadError}
+                  onDismiss={() => setLoadErrorDismissed(true)}
+                  className="mt-6"
+                />
+              )}
               <button
                 type="button"
                 onClick={() => setLoadAttempt((attempt) => attempt + 1)}
@@ -893,7 +930,6 @@ function AdminProductForm({ mode, productId }) {
               onClick={() => {
                 setDeleteOpen(true)
                 setDeleteConfirmation('')
-                setDeleteError('')
               }}
               disabled={saving}
               className="min-h-11 w-full border border-charcoal/30 px-5 text-sm font-medium text-charcoal sm:w-auto"
@@ -903,7 +939,13 @@ function AdminProductForm({ mode, productId }) {
           )}
         </div>
 
-        {formError && <p role="alert" className="mb-5 border border-charcoal/20 bg-white p-4 text-sm">{formError}</p>}
+        {formError && (
+          <ErrorNotice
+            error={formError}
+            onDismiss={() => setFormError(null)}
+            className="mb-5"
+          />
+        )}
         {uploadProgress && (
           <p role="status" aria-live="polite" className="mb-5 border border-charcoal/15 bg-white p-4 text-sm">
             {uploadProgress}
@@ -972,7 +1014,7 @@ function AdminProductForm({ mode, productId }) {
                   value={categoryName}
                   onChange={(event) => {
                     setCategoryName(event.target.value)
-                    setCategoryError('')
+                    setCategoryError(null)
                   }}
                   placeholder="New category"
                   className="h-11 min-w-0 flex-1 border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none sm:w-48"
@@ -987,7 +1029,12 @@ function AdminProductForm({ mode, productId }) {
                 </button>
               </div>
             </div>
-            {categoryError && <p role="alert" className="text-sm">{categoryError}</p>}
+            {categoryError && (
+              <ErrorNotice
+                error={categoryError}
+                onDismiss={() => setCategoryError(null)}
+              />
+            )}
 
             <div>
               <label htmlFor="product-short-description" className="mb-2 block text-sm font-medium">Short description</label>
@@ -1084,7 +1131,10 @@ function AdminProductForm({ mode, productId }) {
             </div>
 
             {photoError && (
-              <p role="alert" className="whitespace-pre-line text-sm text-charcoal">{photoError}</p>
+              <ErrorNotice
+                error={photoError}
+                onDismiss={() => setPhotoError(null)}
+              />
             )}
 
             {photos.length > 0 && (
@@ -1364,7 +1414,6 @@ function AdminProductForm({ mode, productId }) {
                 onChange={(event) => setDeleteConfirmation(event.target.value)}
                 className="mt-2 h-11 w-full border border-charcoal/20 px-3 text-base"
               />
-              {deleteError && <p role="alert" className="mt-3 text-sm">{deleteError}</p>}
               <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
                 <button
                   type="button"

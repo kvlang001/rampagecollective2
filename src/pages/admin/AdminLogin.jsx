@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../auth/AuthContext'
+import ErrorNotice from '../../components/admin/ErrorNotice'
+import { describeError } from '../../lib/getErrorMessage'
 
 const UNAUTHORIZED_MESSAGE = "This account isn't authorized for the admin area."
 
@@ -11,7 +13,16 @@ function AdminLoginPage() {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
-  const [error, setError] = useState(location.state?.unauthorized ? UNAUTHORIZED_MESSAGE : '')
+  const [error, setError] = useState(
+    location.state?.unauthorized ? UNAUTHORIZED_MESSAGE : '',
+  )
+  const [localRouteError, setLocalRouteError] = useState(null)
+  const routeError = location.state?.errorMessage
+    ? {
+      message: location.state.errorMessage,
+      details: location.state.errorDetails ?? '',
+    }
+    : localRouteError
   const handlingUnauthorized = useRef(false)
 
   useEffect(() => {
@@ -38,8 +49,15 @@ function AdminLoginPage() {
     }
 
     handlingUnauthorized.current = true
-    signOut().finally(() => {
-      setError(UNAUTHORIZED_MESSAGE)
+    signOut().then((result) => {
+      const signOutError = result?.error
+      if (signOutError) {
+        setLocalRouteError(describeError(signOutError, 'Signing out'))
+      }
+    }).catch((signOutError) => {
+      setLocalRouteError(describeError(signOutError, 'Signing out'))
+    }).finally(() => {
+      if (!location.state?.errorMessage) setError(UNAUTHORIZED_MESSAGE)
       setSubmitting(false)
     })
   }, [isAdmin, loading, location.state, navigate, signOut, user])
@@ -47,12 +65,23 @@ function AdminLoginPage() {
   const handleSubmit = async (event) => {
     event.preventDefault()
     setError('')
+    setLocalRouteError(null)
+    if (location.state?.errorMessage) {
+      navigate(location.pathname, {
+        replace: true,
+        state: { ...location.state, errorMessage: null, errorDetails: null },
+      })
+    }
     setSubmitting(true)
 
     try {
       const { error: signInError } = await signIn(email, password)
       if (signInError) {
-        setError('Email or password is incorrect.')
+        if (/supabase is not configured|missing supabase environment/i.test(signInError.message ?? '')) {
+          setLocalRouteError(describeError(signInError, 'Signing in'))
+        } else {
+          setError('Email or password is incorrect.')
+        }
         setSubmitting(false)
       }
     } catch {
@@ -94,7 +123,11 @@ function AdminLoginPage() {
               className="h-12 w-full border border-charcoal/20 px-3 text-base focus:border-charcoal focus:outline-none"
             />
           </div>
-          {error && <p role="alert" className="text-sm text-charcoal">{error}</p>}
+          {routeError ? (
+            <ErrorNotice error={routeError} />
+          ) : error && (
+            <p role="alert" className="text-sm text-charcoal">{error}</p>
+          )}
           <button
             type="submit"
             disabled={submitting || loading}

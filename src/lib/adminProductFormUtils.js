@@ -31,29 +31,3 @@ export const createSkuSuggestion = (slug, size, color) =>
     .filter(Boolean)
     .join('-')
     .toUpperCase()
-
-export const getUniqueErrorMessage = (error, context = '') => {
-  if (error?.code !== '23505') return null
-
-  const constraintText = [
-    error.constraint,
-    error.message,
-    error.details,
-    error.hint,
-    context,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-
-  if (constraintText.includes('sku')) return 'That SKU is already taken.'
-  if (constraintText.includes('category') && constraintText.includes('slug')) {
-    return 'That category slug is already taken.'
-  }
-  if (constraintText.includes('slug')) return 'That product slug is already taken.'
-  if (constraintText.includes('size') || constraintText.includes('color')) {
-    return 'That size and color combination already exists.'
-  }
-
-  return 'A value that must be unique is already taken.'
-}

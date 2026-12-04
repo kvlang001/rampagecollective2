@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from './AuthContext'
+import { describeError } from '../lib/getErrorMessage'
 
 function ProtectedAdminRoute({ children }) {
   const { user, isAdmin, loading, signOut } = useAuth()
@@ -26,10 +27,21 @@ function ProtectedAdminRoute({ children }) {
     }
 
     unauthorizedHandled.current = true
-    signOut().finally(() => {
+    let signOutError = null
+    signOut().then((result) => {
+      signOutError = result?.error ?? null
+    }).catch((error) => {
+      signOutError = error
+    }).finally(() => {
+      const description = signOutError ? describeError(signOutError, 'Signing out') : null
       navigate('/admin/login', {
         replace: true,
-        state: { unauthorized: true, from: location },
+        state: {
+          unauthorized: !description,
+          from: location,
+          errorMessage: description?.message,
+          errorDetails: description?.details,
+        },
       })
     })
   }, [isAdmin, loading, location, navigate, signOut, user])

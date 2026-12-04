@@ -38,7 +38,7 @@ export const saveProductActiveStatus = async (productId, isActive) => {
     throw error
   }
   if (!data) {
-    throw new Error('Product status was not updated.')
+    throw Object.assign(new Error('Product status update affected zero rows.'), { code: 'PGRST116' })
   }
 }
 
@@ -55,6 +55,6 @@ export const saveVariantStock = async (variantId, stockQuantity) => {
     throw error
   }
   if (!data) {
-    throw new Error('Variant stock was not updated.')
+    throw Object.assign(new Error('Variant stock update affected zero rows.'), { code: 'PGRST116' })
   }
 }

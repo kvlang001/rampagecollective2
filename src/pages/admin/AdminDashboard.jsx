@@ -7,7 +7,9 @@ import {
   saveVariantStock,
 } from '../../lib/adminInventory'
 import { formatPrice } from '../../lib/products'
-import { getErrorMessage } from '../../lib/getErrorMessage'
+import { describeError, isExpiredSessionError } from '../../lib/getErrorMessage'
+import ErrorNotice from '../../components/admin/ErrorNotice'
+import { useAdminErrors } from '../../components/admin/AdminErrorProvider'
 
 const isLowStock = (variant) => {
   const quantity = Number(variant.stock_quantity ?? 0)
@@ -25,6 +27,7 @@ const getVariantPrice = (product, variant) =>
   variant.price_override_cents ?? product.base_price_cents
 
 function StockControl({ variant, onSave }) {
+  const { showError, showSuccess } = useAdminErrors()
   const savedQuantity = Number(variant.stock_quantity ?? 0)
   const [value, setValue] = useState(String(savedQuantity))
   const [saving, setSaving] = useState(false)
@@ -39,10 +42,12 @@ function StockControl({ variant, onSave }) {
       await onSave(variant.id, quantity)
       setValue(String(quantity))
       setStatus('Saved')
+      showSuccess('Stock updated.')
       window.setTimeout(() => setStatus(''), 2000)
     } catch (error) {
       setValue(String(savedQuantity))
-      setStatus(getErrorMessage(error))
+      setStatus('')
+      showError(error, 'Updating stock', 'The previous value was restored.')
     } finally {
       setSaving(false)
     }
@@ -186,7 +191,7 @@ function ProductIdentity({ product }) {
   )
 }
 
-function ProductStatusControls({ product, activeSaving, activeError, onToggleActive }) {
+function ProductStatusControls({ product, activeSaving, onToggleActive }) {
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="border border-charcoal/15 px-2 py-1 text-[10px] font-medium uppercase tracking-[0.12em] text-charcoal">
@@ -201,7 +206,6 @@ function ProductStatusControls({ product, activeSaving, activeError, onToggleAct
       >
         {activeSaving ? 'Saving…' : product.is_active ? 'Set draft' : 'Activate'}
       </button>
-      {activeError && <p role="alert" className="w-full text-xs text-charcoal">{activeError}</p>}
     </div>
   )
 }
@@ -251,14 +255,16 @@ function DesktopVariantTable({ product, onSaveStock }) {
 
 function AdminDashboardPage() {
   const { user, signOut } = useAuth()
+  const { showError, showSuccess } = useAdminErrors()
   const location = useLocation()
   const navigate = useNavigate()
+  const [dismissedWarningLocationKey, setDismissedWarningLocationKey] = useState('')
   const [products, setProducts] = useState([])
   const [loading, setLoading] = useState(true)
-  const [loadError, setLoadError] = useState('')
+  const [loadError, setLoadError] = useState(null)
+  const [loadErrorDismissed, setLoadErrorDismissed] = useState(false)
   const [search, setSearch] = useState('')
   const [activeSavingIds, setActiveSavingIds] = useState(() => new Set())
-  const [activeErrors, setActiveErrors] = useState({})
   const [retryKey, setRetryKey] = useState(0)
 
   useEffect(() => {
@@ -266,13 +272,18 @@ function AdminDashboardPage() {
 
     const loadProducts = async () => {
       setLoading(true)
-      setLoadError('')
+      setLoadError(null)
+      setLoadErrorDismissed(false)
 
       try {
         const records = await fetchAdminProducts()
         if (active) setProducts(records)
       } catch (error) {
-        if (active) setLoadError(getErrorMessage(error))
+        if (active) {
+          const description = describeError(error, 'Loading inventory')
+          setLoadError(description)
+          if (isExpiredSessionError(error)) showError(error, 'Loading inventory')
+        }
       } finally {
         if (active) setLoading(false)
       }
@@ -283,7 +294,7 @@ function AdminDashboardPage() {
     return () => {
       active = false
     }
-  }, [retryKey])
+  }, [retryKey, showError])
 
   const filteredProducts = useMemo(() => {
     const query = search.trim().toLocaleLowerCase()
@@ -302,15 +313,23 @@ function AdminDashboardPage() {
   }, [products])
 
   const handleSignOut = async () => {
-    await signOut()
-    navigate('/admin/login', { replace: true })
+    try {
+      const { error } = await signOut()
+      if (error) {
+        showError(error, 'Signing out')
+        return
+      }
+      showSuccess('Signed out.')
+      navigate('/admin/login', { replace: true })
+    } catch (error) {
+      showError(error, 'Signing out')
+    }
   }
 
   const handleToggleActive = async (product) => {
     if (activeSavingIds.has(product.id)) return
 
     const nextActive = !product.is_active
-    setActiveErrors((current) => ({ ...current, [product.id]: '' }))
     setProducts((current) => current.map((item) =>
       item.id === product.id ? { ...item, is_active: nextActive } : item,
     ))
@@ -318,11 +337,12 @@ function AdminDashboardPage() {
 
     try {
       await saveProductActiveStatus(product.id, nextActive)
+      showSuccess('Product status updated.')
     } catch (error) {
       setProducts((current) => current.map((item) =>
         item.id === product.id ? { ...item, is_active: product.is_active } : item,
       ))
-      setActiveErrors((current) => ({ ...current, [product.id]: getErrorMessage(error) }))
+      showError(error, 'Updating product status', 'The previous value was restored.')
     } finally {
       setActiveSavingIds((current) => {
         const next = new Set(current)
@@ -381,6 +401,13 @@ function AdminDashboardPage() {
             {location.state.message}
           </p>
         )}
+        {location.state?.warning && dismissedWarningLocationKey !== location.key && (
+          <ErrorNotice
+            error={location.state.warning}
+            onDismiss={() => setDismissedWarningLocationKey(location.key)}
+            className="mb-6"
+          />
+        )}
 
         <section aria-label="Inventory summary" className="mb-8 grid grid-cols-2 gap-3 lg:grid-cols-4">
           {[
@@ -425,12 +452,18 @@ function AdminDashboardPage() {
               Loading inventory…
             </div>
           ) : loadError ? (
-            <div className="py-10 text-center">
-              <p role="alert" className="text-sm text-charcoal">{loadError}</p>
+            <div className="py-10">
+              {!loadErrorDismissed && (
+                <ErrorNotice
+                  error={loadError}
+                  onDismiss={() => setLoadErrorDismissed(true)}
+                  className="text-left"
+                />
+              )}
               <button
                 type="button"
                 onClick={() => setRetryKey((key) => key + 1)}
-                className="mt-5 min-h-11 border border-charcoal/20 px-5 text-sm font-medium text-charcoal"
+                className="mt-5 min-h-11 border border-charcoal/20 px-5 text-sm font-medium"
               >
                 Try again
               </button>
@@ -450,7 +483,6 @@ function AdminDashboardPage() {
                       <ProductStatusControls
                         product={product}
                         activeSaving={activeSavingIds.has(product.id)}
-                        activeError={activeErrors[product.id]}
                         onToggleActive={handleToggleActive}
                       />
                       <p className="font-medium text-charcoal">{formatPrice(product.base_price_cents)}</p>
@@ -486,7 +518,6 @@ function AdminDashboardPage() {
                           <ProductStatusControls
                             product={product}
                             activeSaving={activeSavingIds.has(product.id)}
-                            activeError={activeErrors[product.id]}
                             onToggleActive={handleToggleActive}
                           />
                         </td>
