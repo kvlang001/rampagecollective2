@@ -90,9 +90,9 @@ export function AuthProvider({ children }) {
     let active = true
 
     supabase
-      .from('admins')
-      .select('user_id')
-      .eq('user_id', userId)
+      .from('profiles')
+      .select('role')
+      .eq('id', userId)
       .maybeSingle()
       .then(({ data, error: lookupError }) => {
         if (!active) {
@@ -106,7 +106,7 @@ export function AuthProvider({ children }) {
           return
         }
 
-        setAdminLookupResult(Boolean(data))
+        setAdminLookupResult(data?.role === 'admin')
       })
       .catch((lookupError) => {
         if (active) {
